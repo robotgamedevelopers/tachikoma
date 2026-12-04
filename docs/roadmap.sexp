@@ -15,16 +15,18 @@
            ("seeker" "done" "t-seeker")))
   (:id "t-feasibility" :type :task :title "Qwen4 feasibility study" :state :done
    :evidence ("docs/research/qwen4-feasibility.md"))
-  (:id "t-survey" :type :task :title "Model survey" :state :doing)
+  (:id "t-survey" :type :task :title "Model survey" :state :done
+   :evidence ("docs/research/tachikoma-model-survey.md"))
   (:id "t-exp1" :type :task :title "llama.cpp serving Qwen4 on sprint cards" :state :todo)
   (:id "t-seeker" :type :task :title "DeepSeek Flash on a 128 GB M5 via Chad's seeker" :state :todo
    :said "in particular for tachikoma, Chad has his own version of DeepSeek Flash for 128G M5 hardware here: https://github.com/chadlyb/seeker And he is happy to share with us. Please add this to the roadmap. (Glenn Fiedler, 2026-12-04)"
    :links ("https://github.com/chadlyb/seeker")
-   :what "seeker runs DeepSeek V4.1 Flash (the 1017 weights) on a 128 GB M5 Max by keeping the dense part resident and streaming routed experts from the internal SSD into a large LRU cache. It is Python on MLX (Metal GPU), built on the Apache-2.0 DeepInfer-Mac runtime, with a lossless-FP4-expert build of 398 GiB on disk; its README reports 8 to 11 tok/s decode, 9.9 tok/s at a 90 GiB cache, about 2 minutes to first token at 32K, and 17 of 20 on SWE-20."
+   :what "seeker runs DeepSeek V4.1 Flash (the 1017 weights) on a 128 GB M5 Max by keeping the dense part resident and streaming routed experts from the internal SSD into a 90 to 95 GiB expert cache, from a lossless-FP4-expert build of 398 GiB on disk. It has two engines behind one OpenAI-compatible server (dsserve): dsnative, Chad's own engine (about 11,300 lines of C, Objective-C and Metal), and the DeepInfer-Mac reference runtime (Python on MLX) with his speed patches. Its README at ff42a9f reports, for dsnative on the M5 Max: 19.5 tok/s decode in a real agent session (21.4 with a second-drive mirror), 96 tok/s prefill, a recorded agent session in 386 s against 673 s for the reference runtime, and 17 of 20 on SWE-20."
    :why "A second model family beyond Inkling, sized for the 128 GB M5 MacBook. DeepSeek 4.2 Flash did well on our card trials: 68 passed, 2 failed, 3 timed out. seeker targets V4.1 Flash, so the card numbers are for a different revision."
-   :next ("Run seeker as-is on the M5 MacBook and measure decode tok/s and correct sprint cards per hour against inky"
+   :next ("Check free disk on the M5 MacBook first: the build is about 400 GiB"
+          "Run seeker as-is on the M5 MacBook and measure decode tok/s and correct sprint cards per hour against inky"
           "Then decide whether tachikoma ports it or wraps it")
-   :licence "seeker has no licence file (its NOTICE credits DeepInfer-Mac, Apache-2.0). Chad is happy to share, but before any seeker code is copied into tachikoma (AGPL-3.0) we need a licence from him that is AGPL-compatible: MIT, BSD, Apache-2.0, GPL-3.0 or AGPL-3.0. Glenn or Rowan to ask Chad; until then, research and measurement only.")
+   :licence "Apache-2.0, since seeker commit ff42a9f01ece (license under Apache-2.0), which added LICENSE and NOTICE. Chad: It's based on an apache 2.0 base, so I'm just keeping it apache. ... Most of the new stuff is tests and some tweaks to the quants... so honestly the value is probably mostly the (few days of) research. Apache-2.0 code may come into tachikoma (AGPL-3.0): keep seeker's LICENSE and NOTICE with any code taken, and credit Chad Barb (seeker) and Haorui Li (DeepInfer-Mac). deploy.sh copies part of DeepInfer-Mac that is not in the seeker repo; take that from DeepInfer-Mac itself under its own licence.")
   (:id "later" :type :roadmap :title "Later"
    :rows (("seam" "Model-family engine seam" :later t))
    :columns (("done" "done"))
