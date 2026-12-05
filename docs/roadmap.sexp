@@ -6,6 +6,7 @@
  ((:id "goal" :type :work-set :children ("v010" "foundation" "inkling-native" "inkling-research" "inkling-width" "inkling-context" "inkling-ideas" "inkling-lora" "inkling-later" "seam" "families" "machines" "later")
    :said ("The goal is to get the best local models we can run wide (where appropriate) on our M5 macbook pro, and eventually, M5 ultra studio m5 m 512GB (Glenn Fiedler, 2026-12-05)"
           "We target this. Our goal is 128G of memory and up. Nothing below. We don't care. (Glenn Fiedler, 2026-12-05)"
+          "tachikoma is not about portability either. it becomes exactly the same thing on the same hardware, just as specific, but with multiple models (including inky). it is the successor, but still highly specific. (Glenn Fiedler, 2026-12-05, said in the main Rowan session and relayed here)"
           "I'd like us to continue working in rust (like inky) (Glenn Fiedler, 2026-12-05)"
           "So the other models, you will start with say, inky in rust as a foundation, and then generalize to the other models and port in. (Glenn Fiedler, 2026-12-05)"
           "I think eventually, inky goes into tachikoma. The future is more than just one company's models. (Glenn Fiedler, 2026-12-05)"))
@@ -517,7 +518,7 @@
           ("kv" "KV formats per attention kind, sized per lane, with recurrent state for linear attention")
           ("stream" "Routed experts streamed from SSD into a resident expert cache, for models larger than memory (from seeker)")
           ("chat" "Tokenizer, chat template and tool-call grammar per family")
-          ("profile" "Serving settings derived from the measured machine: lanes, KV pool, context per lane, prefill chunking, kernel choice"))
+          ("profile" "Tuned to the M5 Max MacBook Pro as specifically as inky: lanes, KV pool, context per lane, prefill chunking, kernel choice; no portability layer"))
    :columns (("done" "done"))
    :cells (("desc" "done" "t-desc") ("loop" "done" "t-loop") ("attn" "done" "t-attn") ("moe" "done" "t-moe")
            ("quant" "done" "t-quant") ("kv" "done" "t-kv") ("stream" "done" "t-stream") ("chat" "done" "t-chat")
@@ -533,7 +534,7 @@
   (:id "t-stream" :type :task :title "SSD expert streaming and expert cache" :state :todo
    :links ("https://github.com/chadlyb/seeker"))
   (:id "t-chat" :type :task :title "Tokenizer, template and tool calls per family" :state :todo)
-  (:id "t-profile" :type :task :title "Per-machine serving profiles" :state :todo)
+  (:id "t-profile" :type :task :title "Tuned to the M5 Max MacBook Pro, as specific as inky" :state :todo)
 
   ; ---------------------------------------------------------------- the families, ported in
   (:id "families" :type :roadmap :title "Model families"
@@ -576,6 +577,7 @@
            ("best" "mbp" "m-mbp-best") ("best" "ultra" "m-ultra-best")))
   (:id "m-mbp-profile" :type :task :title "MacBook Pro profile" :state :todo)
   (:id "m-ultra-profile" :type :task :title "M5 Ultra profile" :state :todo
+   :scope "Eventually, when the machine exists: a second specific target tuned as hard as the MacBook, never a portability goal."
    :note "When the machine arrives.")
   (:id "m-mbp-best" :type :task :title "Best model on the MacBook" :state :todo)
   (:id "m-ultra-best" :type :task :title "Best model on the M5 Ultra" :state :todo
