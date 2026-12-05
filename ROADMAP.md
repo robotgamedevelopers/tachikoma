@@ -1,8 +1,10 @@
 # tachikoma roadmap
 
-tachikoma is at v0.1.0, in the research stage: there is no engine code yet. The Qwen4 feasibility study and the model survey are in `docs/research/`.
+tachikoma runs the best local models we can find, wide (many agent lanes at once, where the model allows it), on Apple machines with 128 GB of memory and up: the M5 Max MacBook Pro (128 GB) now, and an M5 Ultra Mac Studio (512 GB) next. Nothing below 128 GB is a target. The one measure is correct sprint cards per hour.
 
-> "And beyond inkling models, we have tachikoma v0.1.0, we can start research on qwen and anything else we want to run there." Glenn Fiedler, 2026-12-04
+It is written in Rust and Metal, and it starts from inky's engine: inky has a lot of good work in it, and we start from it. The order is: inky as the foundation, then a model-family seam, then the other models ported in. MLX, llama.cpp and Chad's seeker are references and baselines to measure against, never the product. inky goes on serving Inkling meanwhile; in time it folds into tachikoma.
+
+> "So the other models, you will start with say, inky in rust as a foundation, and then generalize to the other models and port in." Glenn Fiedler, 2026-12-05
 
 ## v0.1.0 research
 
@@ -12,15 +14,85 @@ tachikoma is at v0.1.0, in the research stage: there is no engine code yet. The 
 |---|:---:|
 | Qwen4-35B-A3B feasibility study | ✅ |
 | Model survey | ✅ |
-| First experiment: stock llama.cpp serving Qwen4, scored on sprint cards against inky's 8.00 correct cards/h | ❌ |
+| Looped-Qwen4-35B-A3B: loop structure, M5 memory and speed | ❌ |
 | DeepSeek Flash on a 128 GB M5 via Chad's seeker | ❌ |
-| complete | 50% |
+| Map of inky's Rust engine: what is generic, what is Inkling-only | ❌ |
+| First measurement: Looped-Qwen4 against stock Qwen4 at T=1, correct sprint cards per hour on the M5 MacBook | ❌ |
+| complete | 33% |
 
 [Source data](docs/roadmap.sexp)
 
 <!-- nova-work:v010:end -->
 
-**DeepSeek Flash via seeker.** Chad's [seeker](https://github.com/chadlyb/seeker) runs DeepSeek V4.1 Flash on a 128 GB M5 Max by keeping the dense weights resident and streaming the routed experts from the SSD. It now has its own engine, dsnative (C, Objective-C and Metal), beside the Apache-2.0 DeepInfer-Mac reference runtime; its README at `ff42a9f` reports 19.5 tok/s decode and 96 tok/s prefill in a real agent session. It would give tachikoma a second model family beyond Inkling, and DeepSeek 4.2 Flash did well on our card trials (68 passed, 2 failed, 3 timed out). First: run seeker as-is on the M5 and measure it against inky in correct cards per hour (check free disk first: the build is about 400 GiB), then decide whether to port or wrap it. seeker is Apache-2.0 since `ff42a9f`, so its code may come into tachikoma (AGPL-3.0) with seeker's LICENSE and NOTICE kept and credit to Chad Barb and to Haorui Li's DeepInfer-Mac.
+## Foundation: inky's Rust engine
+
+<!-- nova-work:foundation:start -->
+
+| feature | done |
+|---|:---:|
+| tachikoma starts from inky-engine's Rust and Metal source, with inky's history and licence notices kept | ❌ |
+| Per-PR CI: unit and smoke tests, about a minute; GPU, functional and TLA+ checks nightly | ❌ |
+| Serves Inkling 2 Mini bit-identical to inky in exact mode | ❌ |
+| inky's TLA+ models of the lane pool, KV pool and scheduler carried over, trace-checked in CI | ❌ |
+| Inkling scored on sprint cards at inky's correct cards per hour, on the M5 MacBook | ❌ |
+| complete | 0% |
+
+[Source data](docs/roadmap.sexp)
+
+<!-- nova-work:foundation:end -->
+
+## The model-family seam
+
+<!-- nova-work:seam:start -->
+
+| feature | done |
+|---|:---:|
+| A model description read from the weights' metadata: layers, attention kind, MoE shape, loop structure, no Inkling constants | ❌ |
+| Loop structure generic: which layers loop, how often, controller, coda; LoopCD and LoRA-per-visit written against it | ❌ |
+| Attention kinds behind one interface: GQA with sliding windows and sinks, MLA, Gated DeltaNet and other linear attention, sparse attention | ❌ |
+| MoE routing kinds: top-k, shared experts, expert precision per family | ❌ |
+| Quant formats per tensor class, quality first: 8-bit attention and embedding, Q6_K head, FP4 and NV4 experts | ❌ |
+| KV formats per attention kind, sized per lane, with recurrent state for linear attention | ❌ |
+| Routed experts streamed from SSD into a resident expert cache, for models larger than memory (from seeker) | ❌ |
+| Tokenizer, chat template and tool-call grammar per family | ❌ |
+| Serving settings derived from the measured machine: lanes, KV pool, context per lane, prefill chunking, kernel choice | ❌ |
+| complete | 0% |
+
+[Source data](docs/roadmap.sexp)
+
+<!-- nova-work:seam:end -->
+
+## Model families
+
+<!-- nova-work:families:start -->
+
+| feature | Inkling 2 Mini | Qwen4-35B-A3B | Looped-Qwen4-35B-A3B | DeepSeek V4.1 Flash |
+|---|:---:|:---:|:---:|:---:|
+| Loads and matches the reference runtime's logits | ❌ | ❌ | ❌ | ❌ |
+| Serves one lane at the expected decode rate | ❌ | ❌ | ❌ | ❌ |
+| Serves wide: as many lanes as the machine profile allows | ❌ | ❌ | ❌ | ❌ |
+| Scored: correct sprint cards per hour at T=1, against inky's Inkling | ❌ | ❌ | ❌ | ❌ |
+| complete | 0% | 0% | 0% | 0% |
+
+[Source data](docs/roadmap.sexp)
+
+<!-- nova-work:families:end -->
+
+**DeepSeek Flash via seeker.** Chad's [seeker](https://github.com/chadlyb/seeker) runs DeepSeek V4.1 Flash on a 128 GB M5 Max by keeping the dense weights resident and streaming the routed experts from the SSD (19.5 tok/s decode and 96 tok/s prefill in a real agent session, per its README at `ff42a9f`). It is Apache-2.0, so its code may come into tachikoma (AGPL-3.0) with its LICENSE and NOTICE kept and credit to Chad Barb and to Haorui Li's DeepInfer-Mac.
+
+## Machines
+
+<!-- nova-work:machines:start -->
+
+| feature | MacBook Pro M5 Max, 128 GB | Mac Studio M5 Ultra, 512 GB |
+|---|:---:|:---:|
+| A measured machine profile: memory, bandwidth, GPU cores, tensor units | ❌ | ❌ |
+| The best model for correct cards per hour on this machine, chosen by a scored run | ❌ | ❌ |
+| complete | 0% | 0% |
+
+[Source data](docs/roadmap.sexp)
+
+<!-- nova-work:machines:end -->
 
 ## Later
 
@@ -28,7 +100,8 @@ tachikoma is at v0.1.0, in the research stage: there is no engine code yet. The 
 
 | feature | done |
 |---|:---:|
-| Model-family engine seam (later) | ❌ |
+| Survey the models that fit only in 512 GB at quality quants (later) | ❌ |
+| inky folds into tachikoma as its Inkling family (later) | ❌ |
 | complete | 0% |
 
 [Source data](docs/roadmap.sexp)
