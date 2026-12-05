@@ -7,6 +7,7 @@
    :said ("The goal is to get the best local models we can run wide (where appropriate) on our M5 macbook pro, and eventually, M5 ultra studio m5 m 512GB (Glenn Fiedler, 2026-12-05)"
           "We target this. Our goal is 128G of memory and up. Nothing below. We don't care. (Glenn Fiedler, 2026-12-05)"
           "tachikoma is not about portability either. it becomes exactly the same thing on the same hardware, just as specific, but with multiple models (including inky). it is the successor, but still highly specific. (Glenn Fiedler, 2026-12-05, said in the main Rowan session and relayed here)"
+          "tachikoma, like inky, is also not about interactive use (necessarily). It trades that away for width, when it can. (Glenn Fiedler, 2026-12-05)"
           "I'd like us to continue working in rust (like inky) (Glenn Fiedler, 2026-12-05)"
           "So the other models, you will start with say, inky in rust as a foundation, and then generalize to the other models and port in. (Glenn Fiedler, 2026-12-05)"
           "I think eventually, inky goes into tachikoma. The future is more than just one company's models. (Glenn Fiedler, 2026-12-05)"))
