@@ -31,6 +31,7 @@ It is written in Rust and Metal, and it starts from inky's engine: inky has a lo
 | feature | done |
 |---|:---:|
 | tachikoma starts from inky-engine's Rust and Metal source, with inky's history and licence notices kept | ❌ |
+| Every borrowed file credited: original headers kept, modified files marked, a CREDITS.md row per source (and NOTICE for Apache code), checked in CI | ❌ |
 | Per-PR CI: unit and smoke tests, about a minute; GPU, functional and TLA+ checks nightly | ❌ |
 | Serves Inkling 2 Mini bit-identical to inky in exact mode | ❌ |
 | inky's TLA+ models of the lane pool, KV pool and scheduler carried over, trace-checked in CI | ❌ |
