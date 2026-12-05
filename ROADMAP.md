@@ -14,11 +14,11 @@ It is written in Rust and Metal, and it starts from inky's engine: inky has a lo
 |---|:---:|
 | Qwen4-35B-A3B feasibility study | ✅ |
 | Model survey | ✅ |
-| Looped-Qwen4-35B-A3B: loop structure, M5 memory and speed | ❌ |
-| DeepSeek Flash on a 128 GB M5 via Chad's seeker | ❌ |
-| Map of inky's Rust engine: what is generic, what is Inkling-only | ❌ |
+| Looped-Qwen4-35B-A3B: loop structure, M5 memory and speed | ✅ |
+| DeepSeek Flash on a 128 GB M5 via Chad's seeker | ✅ |
+| Map of inky's Rust engine: what is generic, what is Inkling-only | ✅ |
 | First measurement: Looped-Qwen4 against stock Qwen4 at T=1, correct sprint cards per hour on the M5 MacBook | ❌ |
-| complete | 33% |
+| complete | 83% |
 
 [Source data](docs/roadmap.sexp)
 

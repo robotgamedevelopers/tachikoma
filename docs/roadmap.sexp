@@ -28,12 +28,14 @@
    :evidence ("docs/research/qwen4-feasibility.md"))
   (:id "t-survey" :type :task :title "Model survey" :state :done
    :evidence ("docs/research/tachikoma-model-survey.md"))
-  (:id "t-looped" :type :task :title "Looped-Qwen4-35B-A3B research" :state :doing
+  (:id "t-looped" :type :task :title "Looped-Qwen4-35B-A3B research" :state :done
+   :evidence ("docs/research/looped-qwen4.md")
    :links ("https://blog.tiltastech.com/projects/looped-qwen4-35b-recurrent-depth/")
    :what "Which layers loop and how many times, any controller or halting, per-visit adapters, how KV behaves across passes, the MoE and attention shape; weights and KV per lane at each quant; lanes x context that fit 128 GB and 512 GB; bandwidth-bound decode estimates. MIT licence, ships an MLX bundle."
    :why "A looped model like Inkling, on the Qwen4 backbone that the survey ranked first; what inky learned about loops (LoopCD, LoRA-per-visit, the controller) should carry over."
    :next ("docs/research/looped-qwen4.md"))
-  (:id "t-seeker" :type :task :title "DeepSeek Flash on a 128 GB M5 via Chad's seeker" :state :doing
+  (:id "t-seeker" :type :task :title "DeepSeek Flash on a 128 GB M5 via Chad's seeker" :state :done
+   :evidence ("docs/research/seeker.md")
    :said "in particular for tachikoma, Chad has his own version of DeepSeek Flash for 128G M5 hardware here: https://github.com/chadlyb/seeker And he is happy to share with us. Please add this to the roadmap. (Glenn Fiedler, 2026-12-04)"
    :links ("https://github.com/chadlyb/seeker")
    :what "seeker runs DeepSeek V4.1 Flash (the 1017 weights) on a 128 GB M5 Max by keeping the dense part resident and streaming routed experts from the internal SSD into a 90 to 95 GiB expert cache, from a lossless-FP4-expert build of 398 GiB on disk. It has two engines behind one OpenAI-compatible server (dsserve): dsnative, Chad's own engine (about 11,300 lines of C, Objective-C and Metal), and the DeepInfer-Mac reference runtime (Python on MLX) with his speed patches. Its README at ff42a9f reports, for dsnative on the M5 Max: 19.5 tok/s decode in a real agent session (21.4 with a second-drive mirror), 96 tok/s prefill, a recorded agent session in 386 s against 673 s for the reference runtime, and 17 of 20 on SWE-20."
@@ -42,7 +44,8 @@
           "Run seeker as-is on the M5 MacBook as the reference: decode tok/s and correct sprint cards per hour (check free disk first: the build is about 400 GiB)"
           "Port its techniques into tachikoma's Rust engine (seam: expert streaming)")
    :licence "Apache-2.0, since seeker commit ff42a9f01ece (license under Apache-2.0), which added LICENSE and NOTICE. Chad: It's based on an apache 2.0 base, so I'm just keeping it apache. ... Most of the new stuff is tests and some tweaks to the quants... so honestly the value is probably mostly the (few days of) research. Apache-2.0 code may come into tachikoma (AGPL-3.0): keep seeker's LICENSE and NOTICE with any code taken, and credit Chad Barb (seeker) and Haorui Li (DeepInfer-Mac). deploy.sh copies part of DeepInfer-Mac that is not in the seeker repo; take that from DeepInfer-Mac itself under its own licence.")
-  (:id "t-reuse" :type :task :title "Map of inky's Rust engine for tachikoma" :state :doing
+  (:id "t-reuse" :type :task :title "Map of inky's Rust engine for tachikoma" :state :done
+   :evidence ("docs/research/inky-reuse.md")
    :what "From inky main (inky-engine, Rust and hand-fused Metal): the loop machinery, the lane and KV pools, the scheduler, prefill chunking, per-machine tunings, the Metal kernels and quant choices, the replay and bench tools, the TLA+ specs; each marked generic or Inkling-specific, and what a model-family seam changes."
    :next ("docs/research/inky-reuse.md"))
   (:id "t-exp1" :type :task :title "Looped-Qwen4 against stock Qwen4 on sprint cards" :state :doing
