@@ -50,10 +50,10 @@ inky's planned v4 moved here: Glenn decided inky stays on a stable 3.0.x and all
 | feature | done |
 |---|:---:|
 | Native expert precision: serve the release's NVFP4 (layers 0-19) and MXFP8 (20-23) expert bytes unchanged, with four specialised decode kernels | ❌ |
-| Tensor-core decode attention on by default (inky #268) | ❌ |
+| Tensor-core decode attention on by default (inky #268) | ✅ |
 | A better KV cache: the 8-bit cache is the main drift past about 512 tokens | ❌ |
 | Built as one target and judged by one scored run on correct cards per hour; a quick KL check per piece on the way in | ❌ |
-| complete | 0% |
+| complete | 25% |
 
 [Source data](docs/roadmap.sexp)
 
@@ -203,7 +203,6 @@ These came from inky's roadmap when inky was set to finish on v3.0.x.
 | Turn-to-turn memory axis — Seal decode-written reply K/V blocks into the prefix cache, mid-span ShortConv state capture (k_state_keep), and cheaper interior start-point window eviction (later) | ❌ |
 | Multi-Mac axis — Distributed MoE expert parallelism and sharded KV block pools across unified-memory Macs over Thunderbolt 5 RDMA (later) | ❌ |
 | Model-scale axis — Parameterize inky for Inkling 2 Small (594B / 17B active, 384 experts) and Inkling (975B / 41B active) on 512 GB M5 Ultra Mac Studio (and dual-Studio TB5) (later) | ❌ |
-| Serve Inkling's shipped expert precision: NVFP4 and MXFP8 experts, bit-exact fast decode, KL check, scored ABBA (later) | ❌ |
 | Research: serve Qwen4-35B-A3B (multi-model; rename to tachikoma) (later) | ❌ |
 | Research: search over the lane's raw log against compaction (after the effort sweep) (later) | ❌ |
 | complete | 0% |
