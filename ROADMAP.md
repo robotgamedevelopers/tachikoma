@@ -41,6 +41,24 @@ It is written in Rust and Metal, and it starts from inky's engine: inky has a lo
 
 <!-- nova-work:foundation:end -->
 
+## Inkling in its released precision
+
+inky's planned v4 moved here: Glenn decided inky stays on a stable 3.0.x and all further Inkling R&D happens in tachikoma.
+
+<!-- nova-work:inkling-native:start -->
+
+| feature | done |
+|---|:---:|
+| Native expert precision: serve the release's NVFP4 (layers 0-19) and MXFP8 (20-23) expert bytes unchanged, with four specialised decode kernels | ❌ |
+| Tensor-core decode attention on by default (inky #268) | ❌ |
+| A better KV cache: the 8-bit cache is the main drift past about 512 tokens | ❌ |
+| Built as one target and judged by one scored run on correct cards per hour; a quick KL check per piece on the way in | ❌ |
+| complete | 0% |
+
+[Source data](docs/roadmap.sexp)
+
+<!-- nova-work:inkling-native:end -->
+
 ## The model-family seam
 
 <!-- nova-work:seam:start -->

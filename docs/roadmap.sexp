@@ -1,9 +1,9 @@
 ; docs/roadmap.sexp: the data the tables in ROADMAP.md are generated from (nova-roadmap render).
 (:schema 1
  :root "goal"
- :page (:roadmaps ("v010" "foundation" "seam" "families" "machines" "later"))
+ :page (:roadmaps ("v010" "foundation" "inkling-native" "seam" "families" "machines" "later"))
  :nodes
- ((:id "goal" :type :work-set :children ("v010" "foundation" "seam" "families" "machines" "later")
+ ((:id "goal" :type :work-set :children ("v010" "foundation" "inkling-native" "seam" "families" "machines" "later")
    :said ("The goal is to get the best local models we can run wide (where appropriate) on our M5 macbook pro, and eventually, M5 ultra studio m5 m 512GB (Glenn Fiedler, 2026-12-05)"
           "We target this. Our goal is 128G of memory and up. Nothing below. We don't care. (Glenn Fiedler, 2026-12-05)"
           "I'd like us to continue working in rust (like inky) (Glenn Fiedler, 2026-12-05)"
@@ -64,6 +64,29 @@
   (:id "t-inkling" :type :task :title "Inkling 2 Mini bit-identical to inky" :state :todo)
   (:id "t-tla" :type :task :title "TLA+ models carried and trace-checked" :state :todo)
   (:id "t-score" :type :task :title "Inkling at inky's correct cards per hour" :state :todo)
+
+  ; ---------------------------------------------------------------- Inkling in its released precision (inky's v4, moved here)
+  (:id "inkling-native" :type :roadmap :title "Inkling in its released precision (inky's v4, moved here)"
+   :said "I don't want to do inky v4. I'd like that work to move over to tachikoma. (Glenn Fiedler, 2026-12-05, said in the main Rowan session and relayed here)"
+   :note "Moved from inky's roadmap area v4 (inky commit e0a52cd7, decided with Glenn 2026-12-04). inky lands on a stable 3.0.x and takes only point releases after that; all further Inkling R&D is tachikoma's. The v4 row 'v3.0.x stays bit-for-bit stable' stays with inky."
+   :rows (("native-experts" "Native expert precision: serve the release's NVFP4 (layers 0-19) and MXFP8 (20-23) expert bytes unchanged, with four specialised decode kernels")
+          ("tc-attn-dec" "Tensor-core decode attention on by default (inky #268)")
+          ("kv-cache" "A better KV cache: the 8-bit cache is the main drift past about 512 tokens")
+          ("scored" "Built as one target and judged by one scored run on correct cards per hour; a quick KL check per piece on the way in"))
+   :columns (("done" "done"))
+   :cells (("native-experts" "done" "t-native-experts") ("tc-attn-dec" "done" "t-tc-attn-dec")
+           ("kv-cache" "done" "t-kv-cache") ("scored" "done" "t-inkling-native-scored")))
+  (:id "t-native-experts" :type :task :title "Native NVFP4 and MXFP8 experts with specialised decode kernels" :state :todo
+   :links ("https://github.com/robotgamedevelopers/inky/blob/main/docs/research/inkling-precision.md"
+           "https://github.com/robotgamedevelopers/inky/tree/rowan/native-experts-measure")
+   :note "From inky t-v4-native-experts. Measured on inky's branch rowan/native-experts-measure (never merged): KL against the shipped-precision reference under 0.001 (v3's requantized experts 0.2-0.58), 0.47 GiB smaller. Needs four specialised decode kernels (NV4 and MX8, gate/up and down); the stopgap generic path is 5% slower at 24 lanes; the expected win with proper kernels is about 4-5% (8% fewer expert bytes). Prefill already has native kernels. Supersedes inky's t-later-native-experts.")
+  (:id "t-tc-attn-dec" :type :task :title "Tensor-core decode attention on by default" :state :todo
+   :links ("https://github.com/robotgamedevelopers/inky/pull/268")
+   :note "From inky t-v4-tc-attn-dec. +15% tok/s on the M5 Max. Not bit-identical, so inky v3.0.x keeps it opt-in (INK_TC_ATTN_DEC, since v3.0.2); on by default here.")
+  (:id "t-kv-cache" :type :task :title "A better KV cache for Inkling" :state :todo
+   :note "From inky t-v4-kv-cache. Past about 512 tokens the 8-bit KV cache is the main source of drift (KL about 0.4, the same as v3's expert error, and the two do not add up; rowan/native-experts-measure, ref-kv8 vs ref-exact), so any gain in passed cards must come from it. Options: higher precision where it matters, or a better quantization scheme. The cost is memory (lanes or context); keep it only if correct cards per hour pays. Ties to the seam's KV formats row.")
+  (:id "t-inkling-native-scored" :type :task :title "Inkling native precision judged by one scored run" :state :todo
+   :note "From inky t-v4-scored-run. Build it as one target; one scored run on correct cards per hour decides; a quick KL check per piece on the way in; no permutation sweeps; pieces are tested individually only if the scored run loses.")
 
   ; ---------------------------------------------------------------- the seam: generalize to model families
   (:id "seam" :type :roadmap :title "The model-family seam"
