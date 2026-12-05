@@ -56,13 +56,18 @@
   ; ---------------------------------------------------------------- the foundation: inky's Rust engine
   (:id "foundation" :type :roadmap :title "Foundation: inky's Rust engine"
    :rows (("base" "tachikoma starts from inky-engine's Rust and Metal source, with inky's history and licence notices kept")
+          ("credits" "Every borrowed file credited: original headers kept, modified files marked, a CREDITS.md row per source (and NOTICE for Apache code), checked in CI")
           ("ci" "Per-PR CI: unit and smoke tests, about a minute; GPU, functional and TLA+ checks nightly")
           ("inkling" "Serves Inkling 2 Mini bit-identical to inky in exact mode")
           ("tla" "inky's TLA+ models of the lane pool, KV pool and scheduler carried over, trace-checked in CI")
           ("score" "Inkling scored on sprint cards at inky's correct cards per hour, on the M5 MacBook"))
    :columns (("done" "done"))
-   :cells (("base" "done" "t-base") ("ci" "done" "t-ci") ("inkling" "done" "t-inkling")
+   :cells (("base" "done" "t-base") ("credits" "done" "t-credits") ("ci" "done" "t-ci") ("inkling" "done" "t-inkling")
            ("tla" "done" "t-tla") ("score" "done" "t-score")))
+  (:id "t-credits" :type :task :title "Credit every source we take code from" :state :todo
+   :said "Make sure as we incorporate code from inky, seeker etc. that we properly credit (Glenn Fiedler, 2026-12-05)"
+   :sources ("inky: Glenn Fiedler and Rowan Claude, GPL-3.0-or-later, robotgamedevelopers/inky" "seeker: Chad Barb, Apache-2.0 (keep LICENSE and NOTICE, mark modified files), github.com/chadlyb/seeker" "DeepInfer-Mac: Haorui Li, under its own licence" "erisinky: Chad Barb, GPL-3.0-or-later, github.com/chadlyb/erisinky" "MLX: Apple, MIT, where Metal arithmetic derives from it" "code inky itself took from Tima and Eriskii forks keeps the credit inky gives it")
+   :note "Each PR that brings code in keeps the original copyright and licence headers, adds a modified-by line where changed, adds a CREDITS.md row (source, commit, author, licence, what was taken), and names the source and commit in its commit message. A CI check refuses a borrowed file with no CREDITS row.")
   (:id "t-base" :type :task :title "tachikoma from inky-engine" :state :todo
    :note "inky stays the Inkling engine and keeps shipping v3.0.x; tachikoma takes its source as the base. Licence: inky is GPL-3.0-or-later, tachikoma AGPL-3.0; GPL-3.0 section 13 allows the combination; notices kept.")
   (:id "t-ci" :type :task :title "tachikoma per-PR CI" :state :todo)
