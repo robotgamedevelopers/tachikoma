@@ -284,12 +284,10 @@
   ; ---------------------------------------------------------------- Inkling: width, scheduling and lanes (from inky)
   (:id "inkling-width" :type :roadmap :title "Inkling: width, scheduling and lanes"
    :note "Moved from inky's roadmap (areas width, modes) at inky main e33d99b, 2026-12-05, when inky was set to finish on stable v3.0.x point releases and further Inkling work moved to tachikoma."
-   :rows (("width-done" "Definition of done: the best local model we can run on the MacBook Pro for nova-sprint, measured by the schema benchmark; frozen to maintenance when gains flatten")
-          ("width-prefill-admission" "Chunked-prefill admission tuned while other lanes decode, with no new kernels first")
+   :rows (("width-prefill-admission" "Chunked-prefill admission tuned while other lanes decode, with no new kernels first")
           ("width-card-prefix-kv" "Shared prefix KV for lanes working the same card")
           ("width-lane-memory" "Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound")
           ("width-deadline-sched" "Deadline-aware scheduling by per-request slack and TTFT/response budgets (Emma, started)")
-          ("width-lane-sweep" "Lane sweep W16 / W20 / W24 on correct cards/h and per-card latency (Stella, started)")
           ("width-dspark-sparse-mixed" "DSpark combined with sparse (`--sparse-topk`) and mixed steps, plus fake-exclusion audit (Emma / Johnny / Aurora, started)")
           ("width-warmup-rush" "Warm-up rush: cold-start admission and staggered prefill smoothing so 24 cold cards do not all prefill at once (Emma, started)")
           ("width-wasted-thinking" "Wasted thinking: effort and thinking-budget sweep, and think-steering (`t-research-think-steer`)")
@@ -298,12 +296,10 @@
           ("width-dflash2-drafter" "`DFlash2` ~0.5B block-diffusion drafter (`incoai/Inkling-2-Mini-DFlash2`, Apache-2.0): design and speculative arm behind `DSpark` + sparse + mixed")
           ("mode-erisinky" "Any ErisInky import only through the lane-width filter, after the baseline exists"))
    :columns (("done" "done"))
-   :cells (("width-done" "done" "t-width-done")
-           ("width-prefill-admission" "done" "t-width-prefill-admission")
+   :cells (("width-prefill-admission" "done" "t-width-prefill-admission")
            ("width-card-prefix-kv" "done" "t-width-card-prefix-kv")
            ("width-lane-memory" "done" "t-width-lane-memory")
            ("width-deadline-sched" "done" "t-width-deadline-sched")
-           ("width-lane-sweep" "done" "t-width-lane-sweep")
            ("width-dspark-sparse-mixed" "done" "t-width-dspark-sparse-mixed")
            ("width-warmup-rush" "done" "t-width-warmup-rush")
            ("width-wasted-thinking" "done" "w-width-wasted-thinking")
@@ -311,9 +307,6 @@
            ("width-forks-head-to-head" "done" "t-width-forks-head-to-head")
            ("width-dflash2-drafter" "done" "t-width-dflash2-drafter")
            ("mode-erisinky" "done" "t-mode-erisinky")))
-  (:id "t-width-done" :type :task :title "Definition of done: the best local model on the MacBook Pro for nova-sprint" :state :todo
-   :note "Why: inky needs an end, or speed work never stops. Done means the best local model we can run on the MacBook Pro (M5 Max) for nova-sprint, measured by nova-sprint's schema benchmark (unique accepted cards merged per wall hour, the conformance curve, cost and the difficulty ceiling; nova-sprint docs/roadmap.sexp, width-measure). When successive changes stop moving that score, inky is frozen to maintenance."
-   :moved-from "inky t-width-done at e33d99b")
   (:id "t-width-prefill-admission" :type :task :title "Chunked-prefill admission tuning while others decode" :state :todo
    :note "Why: at width, new cards' long prompts arrive while other lanes decode, and today one 4K chunk every 17 decode steps gives TTFT p50 27.7 s at 64 lanes (t-research-prefill-share). Tune admission (chunk size, share, deadlines) with the kernels as they are before any new kernel work. Measure: TTFT p50/p95 for a newly admitted lane and decode tok/s of the running lanes, at the widths nova-sprint uses; the benchmark score."
    :moved-from "inky t-width-prefill-admission at e33d99b")
@@ -327,10 +320,6 @@
    :evidence ("src/scheduler.rs" "src/fairness.rs" "src/serve.rs" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
    :note "Owner: Emma (started, 2026-12-02). Why: FIFO plus fixed bypass counts treat an urgent turn near its client or response deadline the same as a fresh card with ample slack, turning survivable bursts into avoidable timeouts. Mechanism: schedule prefill chunks and decode steps against explicit request deadlines and remaining slack while preserving starvation bounds and KV pool safety. Measure: timeout rate, p95/p99 turn latency, and correct cards/h on sprint-bench at full lane width."
    :moved-from "inky t-width-deadline-sched at e33d99b")
-  (:id "t-width-lane-sweep" :type :task :title "Lane sweep W16 / W20 / W24 on correct cards/h and per-card latency" :state :doing
-   :evidence ("docs/LANE-SWEEP.md" "https://github.com/robotgamedevelopers/inky/pull/180" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
-   :note "Owner: Stella (started, 2026-12-02). Why: aggregate tok/s hides context contention, eviction churn, and per-card wall time when lane count rises from 16 to 20 to 24 on 128 GB M5 Max. Mechanism: controlled W16 / W20 / W24 sweep under Stella's captured bench conditions on the frozen sprint-bench card panel. Measure: correct (both-green) cards/h and per-card latency distribution across W16, W20, and W24."
-   :moved-from "inky t-width-lane-sweep at e33d99b")
   (:id "t-width-dspark-sparse-mixed" :type :task :title "DSpark combined with sparse (--sparse-topk) and mixed steps, plus fake-exclusion audit" :state :doing
    :evidence ("src/dspark.rs" "src/engine.rs" "src/serve/step.rs" "docs/DSPARK.md" "nx-1-04aca9a38a6a43efb05f9957cda02cba")
    :note "Owners: Emma, Johnny, Aurora (started, 2026-12-02). Why: DSpark speculative verification, dynamic WHT-sketch sparse top-k retrieval (--sparse-topk), and mixed prefill+decode steps attack orthogonal bottlenecks (decode stride, long-context KV bandwidth, and prefill/decode duty cycle), so artificial mutual exclusions leave compound throughput on the table. Mechanism: audit every guard that disables DSpark alongside --sparse-topk or mixed steps, remove fake exclusions where kernel and paged-KV invariants hold, and gate genuine incompatibilities explicitly. Measure: accepted draft tokens per verify step, decode tok/s at >=64K context under concurrent prefill, and correct cards/h."
@@ -385,8 +374,7 @@
   ; ---------------------------------------------------------------- Inkling: ideas from sprint-bench (from inky)
   (:id "inkling-ideas" :type :roadmap :title "Inkling: ideas from sprint-bench"
    :note "Moved from inky's roadmap (area sprint-bench-ideas) at inky main e33d99b, 2026-12-05, when inky was set to finish on stable v3.0.x point releases and further Inkling work moved to tachikoma."
-   :rows (("sbi-llamacpp-paired" "Paired comparison against stock llama.cpp v1.1.0 at its best configuration (Johnny's pin), on Stella's frozen 24-card panel, scored as both-green cards/h")
-          ("sbi-loopcd-sweep" "LoopCD sweep on pro cards: omega 0 / 0.3 / 1 / 2, tuned on the tuning half and confirmed on the held-out half")
+   :rows (("sbi-loopcd-sweep" "LoopCD sweep on pro cards: omega 0 / 0.3 / 1 / 2, tuned on the tuning half and confirmed on the held-out half")
           ("sbi-effort" "Effort low / medium / high on pro cards")
           ("sbi-parallel-attempts" "Parallel attempts per card (n = 1 / 2 / 4) with distinct recorded seeds and forced divergence; pick by the card's own public checks only, never the referee")
           ("sbi-retry-fast-fail" "Retry only cards that failed fast (not timeouts) with a new seed; measure the flip rate, which also measures how correlated attempts are")
@@ -396,8 +384,7 @@
           ("sbi-harness-prefix" "Share the identical harness prefix (system prompt plus tool definitions, about 10K tokens) across cards, within the reuse isolation rules")
           ("sbi-b1-drafter" "B=1 decode fast path, and a batched neural drafter (DSpark as tested lost: 2.9% acceptance)"))
    :columns (("done" "done"))
-   :cells (("sbi-llamacpp-paired" "done" "t-sbi-llamacpp-paired")
-           ("sbi-loopcd-sweep" "done" "t-sbi-loopcd-sweep")
+   :cells (("sbi-loopcd-sweep" "done" "t-sbi-loopcd-sweep")
            ("sbi-effort" "done" "t-sbi-effort")
            ("sbi-parallel-attempts" "done" "t-sbi-parallel-attempts")
            ("sbi-retry-fast-fail" "done" "t-sbi-retry-fast-fail")
@@ -406,8 +393,6 @@
            ("sbi-loops-4" "done" "t-sbi-loops-4")
            ("sbi-harness-prefix" "done" "t-sbi-harness-prefix")
            ("sbi-b1-drafter" "done" "t-sbi-b1-drafter")))
-  (:id "t-sbi-llamacpp-paired" :type :task :title "Paired comparison against stock llama.cpp v1.1.0 at its best configuration (Johnny's pin), on Stella's frozen 24-card panel, scored as both-green cards/h" :state :todo
-   :moved-from "inky t-sbi-llamacpp-paired at e33d99b")
   (:id "t-sbi-loopcd-sweep" :type :task :title "LoopCD sweep on pro cards: omega 0 / 0.3 / 1 / 2, tuned on the tuning half and confirmed on the held-out half" :state :todo
    :moved-from "inky t-sbi-loopcd-sweep at e33d99b")
   (:id "t-sbi-effort" :type :task :title "Effort low / medium / high on pro cards" :state :todo

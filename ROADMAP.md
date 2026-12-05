@@ -111,12 +111,10 @@ These came from inky's roadmap when inky was set to finish on v3.0.x.
 
 | feature | done |
 |---|:---:|
-| Definition of done: the best local model we can run on the MacBook Pro for nova-sprint, measured by the schema benchmark; frozen to maintenance when gains flatten | ❌ |
 | Chunked-prefill admission tuned while other lanes decode, with no new kernels first | ❌ |
 | Shared prefix KV for lanes working the same card | ❌ |
 | Memory per lane, measured at nova-sprint's real contexts and cut where lanes are memory-bound | ❌ |
 | Deadline-aware scheduling by per-request slack and TTFT/response budgets (Emma, started) | ❌ |
-| Lane sweep W16 / W20 / W24 on correct cards/h and per-card latency (Stella, started) | ❌ |
 | DSpark combined with sparse (`--sparse-topk`) and mixed steps, plus fake-exclusion audit (Emma / Johnny / Aurora, started) | ❌ |
 | Warm-up rush: cold-start admission and staggered prefill smoothing so 24 cold cards do not all prefill at once (Emma, started) | ❌ |
 | Wasted thinking: effort and thinking-budget sweep, and think-steering (`t-research-think-steer`) | ❌ |
@@ -152,7 +150,6 @@ These came from inky's roadmap when inky was set to finish on v3.0.x.
 
 | feature | done |
 |---|:---:|
-| Paired comparison against stock llama.cpp v1.1.0 at its best configuration (Johnny's pin), on Stella's frozen 24-card panel, scored as both-green cards/h | ❌ |
 | LoopCD sweep on pro cards: omega 0 / 0.3 / 1 / 2, tuned on the tuning half and confirmed on the held-out half | ❌ |
 | Effort low / medium / high on pro cards | ❌ |
 | Parallel attempts per card (n = 1 / 2 / 4) with distinct recorded seeds and forced divergence; pick by the card's own public checks only, never the referee | ❌ |
