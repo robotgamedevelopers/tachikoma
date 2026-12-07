@@ -1,0 +1,1641 @@
+diff --git a/docs/BENCH.md b/docs/BENCH.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..e93a830ceef7ef6111cec00e4e48244e0cd87a2b
+--- /dev/null
++++ b/docs/BENCH.md
+@@ -0,0 +1,32 @@
++# Max-width fleet benchmark
++
++Use this replay to diagnose changes in serving throughput, latency, and memory at width. Keep/drop decisions use the standard sprint on the MacBook, with Inky serving wide schema-implementation cards. Compare landed cards per hour and the number of cards passing against a baseline sprint. A completed replay card measures a different event from a passing, landed implementation.
++
++On the reserved M5 MacBook, use the same release model and frozen production fleet capture for the sweep and comparison. The profile in `tools/benchlib/fleet.json` pins the model path, capture path, capture SHA-256, the busy-window length, and the plateau noise margin. The command builds the repository's Go replay client once. It requires Python 3, Go on PATH, a new output directory, and a fleet-admin handoff with port 8096 free. The one-minute load average must be at most one quarter of the logical CPU count and Runner.Worker must be absent. Those checks run again before every leg. The harness holds caffeinate for the run. Fleet administration and wired-limit setup belong to the bench owner.
++
++    tools/bench sweep --base ./inky-base --widths 32,48,64,max --repeats 2 --out ~/bench/sweep-01
++    tools/bench ab --base ./inky-base --candidate ./inky-candidate --widths 64 --repeats 3 --out ~/bench/ab-01
++
++Use the width established by the sweep in the second command. The final max rung requests the server limit of 128 and drives the admitted width reported by /health. At each width the sweep takes the median replay completions per hour across repeats. A later rung is a plateau when that median is flat, gains by less than `plateau_margin` (0.05 in the checked-in profile), or falls by more than that margin. The report then recommends the previous width. A dip inside the margin stays on the climbing side. A gain of at least the margin keeps climbing, and the report then identifies the largest tested width and leaves the plateau open.
++
++Each leg launches a new server on loopback from the `live_service` block in `tools/benchlib/fleet.json`. That block is the running v0.2.3 service: queue 64, `--loopcd 0.3`, effort low, context 131072, 16384 tokens, a record directory, and a spill directory. `--lanes` is the rung width. The service itself is started at 32 lanes. The bench passes `--record-dir` and `--spill-dir` to private directories created for the leg, and reuses them if a soak restarts the server. It does not pass `--key-env`. The bench binds loopback, so the local server stays unauthenticated. `scripts/inky-fleet-serve.sh` is a different command (queue 128, no `--loopcd`, no spill directory, recording only when asked, and `--key-env` for its own listener). The bench records the queue, loopcd, record, and spill disagreement and does not launch from the wrapper. Inherited INK_ and INKY_ overrides are cleared, including test pool limits. Every rung replays the full pinned fixture for `busy_window_s` seconds (120 in the checked-in profile). Wider rungs do not receive a larger card count. Readiness, the wired limit, and the server's admission ceiling are checked before replay. The output directory records hashes and copies of the binaries, model, and fixture, plus the profile, health snapshots, server logs, replay TSV, and combined tables. Published completion columns are `replay_completions` and `replay_completions_per_h`. A failing replay still appends its leg row, and the run stops there. Keep captures, paths, logs and raw results on the bench. Only aggregate, reviewed numbers belong in a PR.
++
++Read comparison.tsv or comparison.md by block and metric. The change is mean(B1,B2) minus mean(A1,A2), beside A2 minus A1 in the same units. Each repeat has its own drift estimate. Positive values mean increases, including for latency and errors. Replay errors and a leg with no completed cards invalidate the run. A 429 followed by a successful retry is reported separately. Missing telemetry is shown as n/a. The complete final health snapshot preserves version-specific counters; spill restore time is cumulative milliseconds. Step statistics in the tables retain the server's units.
++
++Run the pure parser and statistics tests with:
++
++    python3 -m unittest discover -s tools/benchlib
++
++Starting a server, consuming a fleet capture, and measuring the MacBook are functional tests and require a reserved bench window. The checked-in tests include a disposable server and replay that exit and restart without binding the bench port.
++
++## Overnight soak
++
++    tools/bench soak --base ./inky-base --widths 64 --hours 8 --out ~/bench/overnight-01
++
++Choose the width established by the sweep. One wall-clock deadline covers the requested hours. The fixture must be present at `~/bench/fixtures/fleet-64k-temp1.jsonl`. Setup verifies its digest before starting a server.
++
++If serve exits, including exit code 3, the leg keeps the completion events already written, starts a new server, and starts a new replay for the time still left. Those events are shifted onto one soak clock. Downtime stays inside the hourly window, so replay completions per hour fall when the server is down. Restart count increases once per recovery. The sixth serve exit stops the soak, leaves the timeline, samples, and exit log in place, and records status `restart cap`. A replay that exits on its own while the server is still up ends the leg without another restart. A hangup or SIGTERM stops the server and the replay. This command does not install a launchd job.
++
++In `leg-1/`, `hourly.tsv` and `hourly.md` count successful cards by soak-clock completion time. Rates use the full wall-clock window, including downtime and a partial final hour. `completion-events.tsv` is the combined timeline. `server-exits.tsv` lists each serve exit and whether it restarted or tripped the cap. `soak.tsv` records status, restarts, replay completions, and passes (completions divided by the number of cards in the fixture). `samples.tsv` tracks sampled RSS bytes, active lanes, and cumulative estimated idle lane-seconds at approximately ten-second intervals. Idle time uses trapezoidal integration between consecutive healthy samples. The observed-seconds column excludes gaps. These samples span replay launch through completion and have their own monotonic clock.
++
++Replay errors invalidate the leg even when the timed replay finishes.
+diff --git a/tools/bench b/tools/bench
+new file mode 100755
+index 0000000000000000000000000000000000000000..6802173ca98339fe3d1e1acfb97514e940f86715
+--- /dev/null
++++ b/tools/bench
+@@ -0,0 +1,392 @@
++#!/usr/bin/env python3
++"""Measure fleet replay with a fresh local Inky process for each leg."""
++import argparse
++import contextlib
++import csv
++import hashlib
++import json
++import os
++from pathlib import Path
++import platform
++import signal
++import shutil
++import socket
++import subprocess
++import tempfile
++import time
++import urllib.request
++
++from benchlib.results import (comparisons, health_metrics, idle_interval, measurement_for,
++                                publish_metrics, replay_row, run_measured_legs, stage_inputs, sweep_result)
++from benchlib.soak import STILL_RUNNING, ServerExited, recovering_soak, stop_processes
++from benchlib.wrapper import live_serve_argv, service_gaps
++
++TOOLS = Path(__file__).resolve().parent
++PROFILE = TOOLS / "benchlib/fleet.json"
++WRAPPER = TOOLS.parent / "scripts" / "inky-fleet-serve.sh"
++
++
++def guard(profile):
++    if platform.system() != "Darwin" or "MacBook" not in subprocess.check_output(
++            ["system_profiler", "SPHardwareDataType"], text=True):
++        raise RuntimeError("run on the reserved MacBook")
++    if os.getloadavg()[0] > os.cpu_count() / 4:
++        raise RuntimeError("1-minute load exceeds one quarter of logical CPUs")
++    processes = subprocess.check_output(["ps", "-axo", "comm="], text=True)
++    if any(Path(line.strip()).name == "Runner.Worker" for line in processes.splitlines()):
++        raise RuntimeError("Runner.Worker is active")
++    for family, address in [(socket.AF_INET6, "::"), (socket.AF_INET, "0.0.0.0")]:
++        for port in [profile["production_port"], profile["bench_port"]]:
++            with socket.socket(family) as probe:
++                probe.bind((address, port))
++
++
++TRACKED = []
++
++
++@contextlib.contextmanager
++def running(argv, **kwargs):
++    proc = subprocess.Popen(argv, **kwargs)
++    TRACKED.append(proc)
++    try:
++        yield proc
++    finally:
++        stop_processes([proc])
++
++
++def on_hangup(signum, _frame):
++    stop_processes(TRACKED)
++    raise SystemExit(128 + signum)
++
++
++def health(url):
++    with urllib.request.urlopen(url + "/health", timeout=3) as response:
++        info = json.load(response)
++    if info.get("ok") is not True:
++        raise RuntimeError("server unhealthy")
++    return info
++
++
++def wait_ready(server, url):
++    deadline = time.monotonic() + 300
++    while time.monotonic() < deadline:
++        code = server.poll()
++        if code is not None:
++            raise ServerExited(code)
++        try:
++            return health(url)
++        except (OSError, RuntimeError):
++            time.sleep(0.25)
++    raise TimeoutError("server readiness timed out")
++
++
++def table(directory, name, rows, note=""):
++    headers = list(dict.fromkeys(key for row in rows for key in row))
++    with (directory / (name + ".tsv")).open("w") as out:
++        writer = csv.DictWriter(out, headers, delimiter="\t", restval="n/a")
++        writer.writeheader()
++        writer.writerows(rows)
++    lines = [headers, ["---"] * len(headers)]
++    lines.extend([str(row.get(key, "n/a")) for key in headers] for row in rows)
++    (directory / (name + ".md")).write_text("\n".join("| " + " | ".join(line) + " |" for line in lines)
++                                           + "\n\n" + note + "\n")
++
++
++def digest(path):
++    hasher = hashlib.sha256()
++    with path.open("rb") as stream:
++        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
++            hasher.update(chunk)
++    return hasher.hexdigest()
++
++
++def card_count(path):
++    with path.open() as handle:
++        return sum(1 for line in handle if line.strip())
++
++
++def cleared_env():
++    return {key: value for key, value in os.environ.items() if not key.startswith(("INK_", "INKY_"))}
++
++
++def wired_limit(profile):
++    wired = int(subprocess.check_output(["sysctl", "-n", "iogpu.wired_limit_mb"], text=True))
++    if wired != profile["wired_limit_mb"]:
++        raise RuntimeError(f"unexpected wired limit {wired} MB after readiness")
++
++
++def admitted_width(initial, width):
++    if width == "max":
++        width = initial["max_admitted_lanes"]
++    if initial["max_admitted_lanes"] < width:
++        raise RuntimeError(f"requested {width} lanes, server admits {initial['max_admitted_lanes']}")
++    return width
++
++
++def replay_argv(replay, url, fixture, width, server, tsv, markdown, extra):
++    return [str(replay), "--url", url, "--input", str(fixture), "--lanes", str(width),
++            "--server-pid", str(server.pid), "--out-tsv", str(tsv), "--out-md", str(markdown), *extra]
++
++
++def row_from_replay(tsv, width, code):
++    path = Path(tsv)
++    if not path.exists():
++        return {"error": f"replay exited ({code}) without a summary", "lanes": width}, False
++    row = publish_metrics(replay_row(path.read_text(), width))
++    completed = int(row["replay_completions"])
++    errors = int(row["errors"])
++    return row, code == 0 and completed > 0 and errors == 0
++
++
++def attach_health(row, valid, url, directory):
++    try:
++        final = health(url)
++    except (OSError, RuntimeError, TimeoutError, json.JSONDecodeError) as exc:
++        row = dict(row)
++        row["health_error"] = str(exc)
++        return row, False
++    (directory / "health-end.json").write_text(json.dumps(final, indent=2))
++    row = dict(row)
++    row.update(health_metrics(final))
++    return row, valid
++
++
++def sample_once(url, server, width, state, telemetry, samples):
++    now = time.monotonic()
++    try:
++        active = health(url)["active_lanes"]
++    except (OSError, RuntimeError, TimeoutError, json.JSONDecodeError, KeyError):
++        active = None
++    rss = subprocess.run(["ps", "-o", "rss=", "-p", str(server.pid)],
++                         capture_output=True, text=True).stdout.strip()
++    estimate = None
++    if state["previous_time"] is not None and state["previous_active"] is not None and active is not None:
++        try:
++            estimate = idle_interval(width, state["previous_active"], active, now - state["previous_time"])
++        except ValueError:
++            estimate = None
++    if estimate is not None:
++        telemetry["estimated_idle_lane_s"] += estimate
++        telemetry["observed_s"] += now - state["previous_time"]
++    samples.writerow([
++        now - state["start"], server.pid, int(rss) * 1024 if rss.isdigit() else "n/a",
++        active if active is not None else "n/a", telemetry["observed_s"], telemetry["estimated_idle_lane_s"]])
++    state["previous_time"] = now
++    state["previous_active"] = active
++
++
++def summed_errors(directory, width):
++    total = 0
++    found = False
++    for path in sorted(directory.glob("replay-events-*.tsv")):
++        found = True
++        total += int(replay_row(path.read_text(), width)["errors"])
++    if not found:
++        return None
++    return total
++
++
++def run_soak(args, profile, replay, directory, binary, width, url, bind, records, spill):
++    """One wall-clock deadline. A serve exit restarts until the cap; partial events stay."""
++    env = cleared_env()
++    telemetry = {"observed_s": 0.0, "estimated_idle_lane_s": 0.0}
++    state = {"previous_time": None, "previous_active": None, "start": time.monotonic(), "ready": False}
++    log = (directory / "server.log").open("a")
++    samples_file = (directory / "samples.tsv").open("w", buffering=1)
++    samples = csv.writer(samples_file, delimiter="\t")
++    samples.writerow(["elapsed_s", "server_pid", "rss_bytes", "active_lanes",
++                      "observed_s", "estimated_idle_lane_s"])
++    outcome = None
++
++    def launch_server():
++        argv = live_serve_argv(binary, args.model, bind, width, profile["live_service"], records, spill)
++        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env)
++        TRACKED.append(proc)
++        return proc
++
++    def wait_ready_cb(server):
++        info = wait_ready(server, url)
++        wired_limit(profile)
++        if not state["ready"]:
++            if info["max_admitted_lanes"] < width:
++                raise RuntimeError(
++                    f"requested {width} lanes, server admits {info['max_admitted_lanes']}")
++            (directory / "health-start.json").write_text(json.dumps(info, indent=2))
++            state["ready"] = True
++        return info
++
++    def launch_replay(remaining, events_path, server):
++        millis = max(1, int(remaining * 1000))
++        tsv = directory / f"replay-{events_path.stem}.tsv"
++        markdown = directory / f"replay-{events_path.stem}.md"
++        command = replay_argv(replay, url, args.input, width, server, tsv, markdown, profile["replay"])
++        command += ["--duration", f"{millis}ms", "--events", str(events_path)]
++        proc = subprocess.Popen(command)
++        TRACKED.append(proc)
++        return proc
++
++    def watch(server, replay):
++        if server.poll() is None:
++            sample_once(url, server, width, state, telemetry, samples)
++        try:
++            return replay.wait(timeout=10)
++        except subprocess.TimeoutExpired:
++            return STILL_RUNNING
++
++    try:
++        outcome = recovering_soak(
++            directory, args.hours * 3600, launch_server, wait_ready_cb, launch_replay, watch,
++            telemetry=telemetry, set_size=args.set_size)
++        with (directory / "soak.tsv").open() as handle:
++            summary = list(csv.DictReader(handle, delimiter="\t"))[0]
++        errors = summed_errors(directory, width)
++        row = {
++            "lanes": width,
++            "status": summary["status"],
++            "restarts": summary["restarts"],
++            "replay_completions": summary["replay_completions"],
++            "passes": summary["passes"],
++            "errors": "n/a" if errors is None else errors,
++        }
++        valid = (summary["status"] == "completed" and int(summary["replay_completions"]) > 0
++                 and errors == 0)
++        if outcome.server is not None and outcome.server.poll() is None:
++            row, valid = attach_health(row, valid, url, directory)
++        return row, valid
++    finally:
++        samples_file.close()
++        if outcome is not None and outcome.server is not None:
++            stop_processes([outcome.server])
++        log.close()
++
++
++def run_leg(args, profile, replay, directory, binary, width):
++    directory.mkdir()
++    bind = f"127.0.0.1:{profile['bench_port']}"
++    url = "http://" + bind
++    records = directory / "records"
++    records.mkdir(mode=0o700)
++    spill = directory / "spill"
++    spill.mkdir(mode=0o700)
++    if args.mode == "soak":
++        return run_soak(args, profile, replay, directory, binary, width, url, bind, records, spill)
++    env = cleared_env()
++    requested = profile["max_spans"] if width == "max" else width
++    measurement = measurement_for(profile)
++    with (directory / "server.log").open("w") as log:
++        argv = live_serve_argv(binary, args.model, bind, requested, profile["live_service"], records, spill)
++        with running(argv, stdout=log, stderr=subprocess.STDOUT, env=env) as server:
++            initial = wait_ready(server, url)
++            (directory / "health-start.json").write_text(json.dumps(initial, indent=2))
++            wired_limit(profile)
++            width = admitted_width(initial, width)
++            tsv = directory / "replay.tsv"
++            command = replay_argv(replay, url, args.input, width, server, tsv,
++                                  directory / "replay.md", profile["replay"])
++            completed = subprocess.run(command + ["--duration", f"{measurement['duration_s']}s"], check=False)
++            row, valid = row_from_replay(tsv, width, completed.returncode)
++            return attach_health(row, valid, url, directory)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("mode", choices=("sweep", "ab", "soak"))
++    for name in ("base", "out"):
++        parser.add_argument("--" + name, required=True, type=Path)
++    parser.add_argument("--candidate", type=Path)
++    parser.add_argument("--widths", help="comma-separated sweep widths, or one A/B width", required=True)
++    parser.add_argument("--repeats", type=int, default=1)
++    parser.add_argument("--hours", type=int, help="positive whole hours for a single soak")
++    args = parser.parse_args()
++    profile = json.loads(PROFILE.read_text())
++    args.model = Path(profile["model"]).expanduser()
++    args.input = Path(profile["fixture"]).expanduser()
++    parts = args.widths.split(",")
++    use_max = parts[-1] == "max" and args.mode == "sweep"
++    try:
++        widths = [int(item) for item in (parts[:-1] if use_max else parts)]
++    except ValueError:
++        parser.error("use numeric widths and an optional final max in sweep mode")
++    if widths != sorted(set(widths)) or any(w < 1 or w > profile["max_spans"] for w in widths) or args.repeats < 1:
++        parser.error("positive repeats and strictly increasing positive widths required")
++    if args.mode == "soak":
++        if len(widths) != 1 or args.repeats != 1 or not args.hours or args.hours < 1 or args.candidate:
++            parser.error("soak requires one width, one base binary, one leg, and positive --hours")
++    elif args.hours is not None:
++        parser.error("--hours is for soak mode")
++    if use_max:
++        widths.append("max")
++    if args.mode == "ab" and (not args.candidate or len(widths) != 1):
++        parser.error("ab needs --candidate and one width")
++    for name in ("base", "candidate", "model", "input"):
++        if getattr(args, name):
++            setattr(args, name, getattr(args, name).resolve(strict=True))
++    guard(profile)
++    fixture_digest = digest(args.input)
++    if fixture_digest != profile["fixture_sha256"]:
++        parser.error("fleet capture differs from the checked-in SHA-256 pin")
++    args.set_size = card_count(args.input)
++    if args.set_size < 1:
++        parser.error("fleet capture has no cards")
++    measurement = measurement_for(profile)
++    args.out = args.out.resolve()
++    args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
++    (args.out / "profile.json").write_bytes(PROFILE.read_bytes())
++    sources = {"base": args.base, "model": args.model, "fixture": args.input}
++    if args.candidate:
++        sources["candidate"] = args.candidate
++    staged = stage_inputs(args.out / "inputs", sources)
++    binaries = {"A": staged["base"]["sha256"]}
++    if args.candidate:
++        binaries["B"] = staged["candidate"]["sha256"]
++    manifest = dict(
++        mode=args.mode, hours=args.hours, binaries=binaries, widths=widths, repeats=args.repeats,
++        model=str(args.model), fleet_input=str(args.input), fixture_sha256=fixture_digest,
++        profile_sha256=digest(PROFILE), measurement=measurement, inputs=staged,
++        wrapper_disagreement=service_gaps(WRAPPER.read_text(), profile["live_service"]))
++    (args.out / "run.json").write_text(json.dumps(manifest, indent=2))
++    items = []
++    leg_number = 0
++    builds = "ABBA" if args.mode == "ab" else "A"
++    for repeat in range(1, args.repeats + 1):
++        for width in widths:
++            for build in builds:
++                leg_number += 1
++                binary = args.base if build == "A" else args.candidate
++                items.append(dict(leg=leg_number, repeat=repeat, width=width, build=build, binary=binary))
++    seen = []
++    with running(["caffeinate", "-dimsu", "-w", str(os.getpid())]), tempfile.TemporaryDirectory() as scratch:
++        fixture = Path(scratch) / args.input.name
++        shutil.copyfile(args.input, fixture)
++        if digest(fixture) != fixture_digest:
++            raise RuntimeError("fleet capture changed during setup")
++        args.input = fixture
++        replay = Path(scratch) / "replay"
++        subprocess.run(["go", "build", "-o", replay, "."], cwd=TOOLS / "replay", check=True)
++
++        def start_leg(item):
++            row, valid = run_leg(args, profile, replay, args.out / f"leg-{item['leg']}",
++                                 item["binary"], item["width"])
++            full = dict(leg=item["leg"], repeat=item["repeat"], build=item["build"], **row)
++            seen.append(full)
++            table(args.out, "legs", seen)
++            if args.mode == "ab" and valid and len(seen) % 4 == 0:
++                table(args.out, "comparison", comparisons(seen))
++            return full, valid
++
++        rows, error = run_measured_legs(items, start_leg, lambda: guard(profile))
++    note = ""
++    if args.mode == "sweep" and error is None and rows:
++        note = sweep_result(rows, profile["plateau_margin"])
++    if rows:
++        table(args.out, "legs", rows, note)
++    if args.mode == "ab" and error is None:
++        table(args.out, "comparison", comparisons(rows))
++    if error:
++        raise RuntimeError(error)
++
++
++if __name__ == "__main__":
++    signal.signal(signal.SIGHUP, on_hangup)
++    signal.signal(signal.SIGTERM, on_hangup)
++    main()
+diff --git a/tools/benchlib/fleet.json b/tools/benchlib/fleet.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..e947f6207941a7f2e205a9b525ac70fb6306f7c0
+--- /dev/null
++++ b/tools/benchlib/fleet.json
+@@ -0,0 +1,25 @@
++{
++  "model": "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf",
++  "fixture": "~/bench/fixtures/fleet-64k-temp1.jsonl",
++  "fixture_sha256": "9361cc72d7f4357c4d836dcb70f2b4a04faa61a810dea6ca50b1aa348c011b34",
++  "wired_limit_mb": 118000,
++  "production_port": 8096,
++  "bench_port": 18096,
++  "max_spans": 128,
++  "replay": [
++    "--force-stream",
++    "--measure-headroom"
++  ],
++  "busy_window_s": 120,
++  "plateau_margin": 0.05,
++  "live_service": {
++    "version": "v0.2.3",
++    "queue": "64",
++    "loopcd": "0.3",
++    "effort": "low",
++    "ctx": "131072",
++    "tokens": "16384",
++    "record": true,
++    "spill": true
++  }
++}
+diff --git a/tools/benchlib/results.py b/tools/benchlib/results.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ab40e74d0c420177cd6d7e6120f1c2c3fbda7e0
+--- /dev/null
++++ b/tools/benchlib/results.py
+@@ -0,0 +1,192 @@
++from pathlib import Path
++import csv
++import io
++import math
++from statistics import mean, median
++
++
++def replay_row(tsv, width):
++    reader = csv.DictReader(io.StringIO(tsv), delimiter="\t")
++    rows = list(reader)
++    required = {"cards_per_hour", "total_tok_s", "ttft_p50_ms", "ttft_p95_ms",
++                "errors", "retries_429", "peak_memory_bytes", "cards_completed", "lanes"}
++    if len(rows) != 1 or not required.issubset(reader.fieldnames or ()):
++        raise ValueError("expected one complete replay TSV row")
++    row = rows[0]
++    if int(row["lanes"]) != width:
++        raise ValueError("replay lane count differs from server")
++    for value in row.values():
++        if value != "n/a" and not math.isfinite(float(value)):
++            raise ValueError("invalid replay metric")
++    return row
++
++
++def health_metrics(health):
++    # Current servers omit both deferral counters at zero. Older health schemas lack them.
++    absent = 0 if "prefill_share" in health else "n/a"
++    data = {"admit_deferrals": health.get("admit_deferrals", absent),
++            "step_deferrals": health.get("step_deferrals", absent),
++            "evictions": health.get("evictions", "n/a"),
++            "restore_total_ms": "n/a"}
++    if "spill_restore_us_total" in health:
++        data["restore_total_ms"] = health["spill_restore_us_total"] / 1000
++    for key, value in health.items():
++        if "step" in key or key.startswith(("spill_", "prefill_share", "evict")):
++            def flatten(name, item):
++                if isinstance(item, dict):
++                    for child, number in item.items():
++                        flatten(f"{name}.{child}", number)
++                elif isinstance(item, (float, int)):
++                    data[name] = item
++            flatten(key, value)
++    return data
++
++
++def comparisons(rows):
++    results = []
++    for index in range(0, len(rows), 4):
++        group = rows[index:index + 4]
++        if [r["build"] for r in group] != list("ABBA"):
++            raise ValueError("expected a complete ABBA block")
++        keys = set.union(*(set(row) for row in group)) - {"leg", "build", "lanes", "repeat"}
++        for key in sorted(keys):
++            values = [row.get(key, "n/a") for row in group]
++            delta = drift = "n/a"
++            if "n/a" not in (values[0], values[3]):
++                drift = float(values[3]) - float(values[0])
++            if "n/a" not in values:
++                a1, b1, b2, a2 = map(float, values)
++                delta = mean([b1, b2]) - mean([a1, a2])
++            results.append(dict(repeat=group[0]["repeat"], metric=key,
++                                candidate_minus_base=delta, base_end_minus_start=drift))
++    return results
++
++
++def rate_of(row):
++    if "replay_completions_per_h" in row:
++        return float(row["replay_completions_per_h"])
++    return float(row["cards_per_hour"])
++
++
++def sweep_result(rows, margin=0.05):
++    """A wider rung plateaus unless it gains by at least the noise margin.
++
++    A flat rate or a smaller gain is a plateau. A drop larger than the margin
++    is a plateau. A drop inside the margin is noise and stays on the climbing
++    side. A gain of at least the margin leaves the plateau open.
++    """
++    if not 0 <= margin < 1:
++        raise ValueError("plateau margin must be in [0, 1)")
++    widths = sorted({row["lanes"] for row in rows}, key=int)
++    previous = None
++    for width in widths:
++        rate = median(rate_of(row) for row in rows if row["lanes"] == width)
++        if previous:
++            prior = previous[1]
++            flat_or_small_gain = prior <= rate < prior * (1 + margin)
++            sharp_drop = rate < prior * (1 - margin)
++            if flat_or_small_gain or sharp_drop:
++                return f"First plateau at {width} lanes. Use {previous[0]} lanes."
++        previous = width, rate
++    return f"No plateau observed. Highest tested width: {widths[-1]}."
++
++
++def publish_metrics(row):
++    out = dict(row)
++    if "cards_per_hour" in out:
++        out["replay_completions_per_h"] = out.pop("cards_per_hour")
++    if "cards_completed" in out:
++        out["replay_completions"] = out.pop("cards_completed")
++    return out
++
++
++def soak_passes(completions, set_size):
++    if set_size <= 0:
++        raise ValueError("card set is empty")
++    return completions / set_size
++
++
++def measurement_for(profile):
++    """One fixed busy window and the full fixture, for every width."""
++    if "cards_per_lane" in profile or "serve" in profile:
++        raise ValueError("profile still carries a hand-copied serve or a width-scaled card count")
++    window = int(profile["busy_window_s"])
++    if window < 1:
++        raise ValueError("busy window must be positive")
++    return {"duration_s": window, "card_set": "fixture"}
++
++
++def run_measured_legs(items, start_leg, guard):
++    """Run each leg, re-check the guard, and keep a failing leg's row."""
++    rows = []
++    error = None
++    for index, item in enumerate(items, start=1):
++        try:
++            guard()
++            row, valid = start_leg(item)
++        except Exception as exc:
++            row, valid = {"error": str(exc)}, False
++        if isinstance(item, dict):
++            for key in ("leg", "repeat", "build"):
++                if key in item and key not in row:
++                    row[key] = item[key]
++            row.setdefault("leg", index)
++        rows.append(row)
++        if not valid:
++            error = row.get("error") or "incomplete or errored replay, see legs.tsv"
++            break
++    return rows, error
++
++
++def stage_inputs(directory, paths):
++    import hashlib
++    import shutil
++    directory = Path(directory)
++    directory.mkdir(mode=0o700)
++    staged = {}
++    for label, source in paths.items():
++        source = Path(source)
++        target = directory / f"{label}-{source.name}"
++        shutil.copy2(source, target)
++        digest = hashlib.sha256(target.read_bytes()).hexdigest()
++        staged[label] = {"sha256": digest, "file": target.name}
++    return staged
++
++
++def hourly_rates(events, fallback_seconds):
++    """Bucket successful cards by completion time, including the final drain."""
++    counts = {}
++    elapsed = fallback_seconds
++    started = False
++    for line in events:
++        kind, timestamp = line.rstrip().split("\t")
++        nanos = int(timestamp)
++        if kind == "start":
++            started = True
++        elif kind == "card":
++            hour = nanos // 3_600_000_000_000
++            counts[hour] = counts.get(hour, 0) + 1
++        elif kind == "end":
++            elapsed = nanos / 1e9
++        else:
++            raise ValueError(f"unknown replay event {kind}")
++    if not started:
++        return []
++    rows = []
++    for hour in range(math.ceil(elapsed / 3600)):
++        seconds = min(3600, elapsed - hour * 3600)
++        cards = counts.get(hour, 0)
++        # A completion exactly on the final boundary belongs to the final window.
++        if hour == math.ceil(elapsed / 3600) - 1:
++            cards += counts.get(hour + 1, 0)
++        rows.append(dict(hour=hour + 1, seconds=seconds, replay_completions=cards,
++                         replay_completions_per_h=cards * 3600 / seconds))
++    return rows
++
++
++def idle_interval(width, prev_active, active, seconds):
++    if prev_active is None or active is None:
++        return None
++    if not (0 <= active <= width and 0 <= prev_active <= width):
++        raise ValueError("active lanes outside admitted width")
++    return seconds * (width - (prev_active + active) / 2)
+diff --git a/tools/benchlib/soak.py b/tools/benchlib/soak.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d1b788159f5824a52d3bb81704ce8ae1bbcd1ad
+--- /dev/null
++++ b/tools/benchlib/soak.py
+@@ -0,0 +1,245 @@
++import csv
++import math
++from pathlib import Path
++
++# A tight crash loop stops here. The next serve exit keeps the evidence already written.
++RESTART_CAP = 5
++STILL_RUNNING = object()
++
++
++class ServerExited(RuntimeError):
++    def __init__(self, code):
++        super().__init__(f"server exited with {code}")
++        self.code = code
++
++
++class SoakOutcome:
++    def __init__(self, status, restarts, exits, server):
++        self.status = status
++        self.restarts = restarts
++        self.exits = exits
++        self.server = server
++
++
++def wall_hourly_rates(events, wall_seconds):
++    """Bucket cards by soak-clock nanoseconds. wall_seconds includes downtime."""
++    if wall_seconds <= 0:
++        return []
++    counts = {}
++    for kind, nanos in events:
++        if kind != "card":
++            continue
++        if nanos < 0:
++            raise ValueError("negative completion time")
++        hour = nanos // 3_600_000_000_000
++        counts[hour] = counts.get(hour, 0) + 1
++    rows = []
++    windows = math.ceil(wall_seconds / 3600)
++    for hour in range(windows):
++        seconds = min(3600, wall_seconds - hour * 3600)
++        if seconds <= 0:
++            continue
++        cards = counts.get(hour, 0)
++        if hour == windows - 1:
++            cards += counts.get(hour + 1, 0)
++        rows.append(dict(hour=hour + 1, seconds=seconds, replay_completions=cards,
++                         replay_completions_per_h=cards * 3600 / seconds))
++    return rows
++
++
++def append_shifted(destination, segment, offset_ns):
++    """Append one generation's timeline onto the soak clock. A torn final line is skipped."""
++    path = Path(segment)
++    if not path.exists():
++        return
++    lines = []
++    for raw in path.read_text().splitlines():
++        if not raw.strip():
++            continue
++        try:
++            kind, timestamp = raw.split("\t")
++            nanos = offset_ns + int(timestamp)
++        except ValueError:
++            continue
++        lines.append(f"{kind}\t{nanos}\n")
++    with Path(destination).open("a") as out:
++        out.writelines(lines)
++
++
++def read_events(path):
++    events = []
++    file = Path(path)
++    if not file.exists():
++        return events
++    for raw in file.read_text().splitlines():
++        if not raw.strip():
++            continue
++        try:
++            kind, timestamp = raw.split("\t")
++            events.append((kind, int(timestamp)))
++        except ValueError:
++            continue
++    return events
++
++
++def write_table(directory, name, rows, note=""):
++    directory = Path(directory)
++    if not rows:
++        return
++    headers = list(dict.fromkeys(key for row in rows for key in row))
++    with (directory / (name + ".tsv")).open("w") as out:
++        writer = csv.DictWriter(out, headers, delimiter="\t", restval="n/a")
++        writer.writeheader()
++        writer.writerows(rows)
++    lines = [headers, ["---"] * len(headers)]
++    lines.extend([str(row.get(key, "n/a")) for key in headers] for row in rows)
++    body = "\n".join("| " + " | ".join(line) + " |" for line in lines)
++    (directory / (name + ".md")).write_text(body + "\n\n" + note + "\n")
++
++
++def reap(proc):
++    if proc is None or proc.poll() is not None:
++        if proc is not None and proc.poll() is not None:
++            try:
++                proc.wait(timeout=15)
++            except Exception:
++                pass
++        return
++    proc.terminate()
++    try:
++        proc.wait(timeout=15)
++    except Exception:
++        kill = getattr(proc, "kill", None)
++        if kill:
++            kill()
++        try:
++            proc.wait(timeout=15)
++        except Exception:
++            pass
++
++
++def recovering_soak(directory, seconds, launch_server, wait_ready, launch_replay, watch,
++                    cap=RESTART_CAP, now=None, telemetry=None, set_size=None):
++    """Run one wall-clock soak, restarting serve and replay until the deadline or the cap."""
++    if now is None:
++        import time
++        now = time.monotonic
++    directory = Path(directory)
++    directory.mkdir(parents=True, exist_ok=True)
++    telemetry = {} if telemetry is None else telemetry
++    events_path = directory / "completion-events.tsv"
++    events_path.touch()
++    start = now()
++    deadline = start + seconds
++    restarts = 0
++    exits = []
++    status = "interrupted"
++    server = None
++    last_pid = "n/a"
++
++    def record_exit(proc):
++        nonlocal restarts, status, server
++        code = proc.poll()
++        if code is None:
++            code = "n/a"
++        exits.append(code)
++        reap(proc)
++        if server is proc:
++            server = None
++        if restarts >= cap:
++            status = "restart cap"
++            return "stop"
++        restarts += 1
++        return "again"
++
++    try:
++        while True:
++            if now() >= deadline:
++                status = "completed"
++                break
++            server = launch_server()
++            last_pid = getattr(server, "pid", "n/a")
++            try:
++                wait_ready(server)
++            except ServerExited:
++                if record_exit(server) == "stop":
++                    break
++                continue
++            remaining = deadline - now()
++            if remaining <= 0:
++                status = "completed"
++                break
++            segment = directory / f"events-{restarts}.tsv"
++            offset_ns = int((now() - start) * 1e9)
++            replay = launch_replay(remaining, segment, server)
++            replay_code = None
++            while server.poll() is None:
++                step = watch(server, replay)
++                if server.poll() is not None:
++                    break
++                if step is STILL_RUNNING:
++                    continue
++                replay_code = step
++                break
++            reap(replay)
++            append_shifted(events_path, segment, offset_ns)
++            if server.poll() is not None:
++                if record_exit(server) == "stop":
++                    break
++                continue
++            if replay_code not in (0, None):
++                status = f"replay exited ({replay_code})"
++                break
++            status = "completed"
++            break
++    except BaseException:
++        if server is not None and server.poll() is None:
++            reap(server)
++            server = None
++        raise
++    finally:
++        wall = now() - start
++        rows = wall_hourly_rates(read_events(events_path), wall)
++        write_table(directory, "hourly", rows)
++        exit_rows = []
++        for index, code in enumerate(exits):
++            action = "cap" if status == "restart cap" and index == len(exits) - 1 else "restart"
++            exit_rows.append(dict(seq=index + 1, returncode=code, action=action))
++        write_table(directory, "server-exits", exit_rows)
++        pid = last_pid
++        if server is not None and server.poll() is None:
++            pid = getattr(server, "pid", pid)
++        elif server is None and status != "completed":
++            pid = last_pid
++        completions = sum(1 for kind, _ in read_events(events_path) if kind == "card")
++        passes = "n/a" if not set_size else completions / set_size
++        write_table(directory, "soak", [dict(
++            status=status,
++            server_pid=pid,
++            unexpected_server_exits=len(exits),
++            restarts=restarts,
++            restart_cap=cap,
++            replay_completions=completions,
++            passes=passes,
++            observed_s=telemetry.get("observed_s", 0.0),
++            estimated_idle_lane_s=telemetry.get("estimated_idle_lane_s", 0.0))])
++    live = server if server is not None and server.poll() is None else None
++    return SoakOutcome(status, restarts, exits, live)
++
++
++def stop_processes(processes):
++    """Terminate every still-running child. A hangup must not leave serve or replay up."""
++    for proc in processes:
++        if proc is None or proc.poll() is not None:
++            continue
++        proc.terminate()
++        try:
++            proc.wait(timeout=15)
++        except Exception:
++            kill = getattr(proc, "kill", None)
++            if kill:
++                kill()
++            try:
++                proc.wait(timeout=15)
++            except Exception:
++                pass
+diff --git a/tools/benchlib/test_results.py b/tools/benchlib/test_results.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..108b91a34962518ea91560afadbe78a4d33d8c09
+--- /dev/null
++++ b/tools/benchlib/test_results.py
+@@ -0,0 +1,142 @@
++import hashlib
++import tempfile
++import unittest
++from pathlib import Path
++
++from results import (comparisons, health_metrics, hourly_rates, idle_interval, measurement_for,
++                     publish_metrics, replay_row, run_measured_legs, soak_passes, stage_inputs,
++                     sweep_result)
++
++
++class ResultsTest(unittest.TestCase):
++    def test_one_rung(self):
++        header = "lanes total_tok_s ttft_p50_ms ttft_p95_ms errors retries_429 peak_memory_bytes cards_completed cards_per_hour"
++        tsv = header.replace(" ", "\t") + "\n2\t3\t4\t5\t0\t1\tn/a\t2\t30\n"
++        self.assertEqual(replay_row(tsv, 2)["peak_memory_bytes"], "n/a")
++        for bad in (tsv.replace("30", "nan"), tsv + tsv, tsv.replace("lanes", "concurrency")):
++            with self.assertRaises(ValueError):
++                replay_row(bad, 2)
++        with self.assertRaises(ValueError):
++            replay_row(tsv, 4)
++
++    def test_health_units_and_missing_counters(self):
++        metrics = health_metrics({"spill_restore_us_total": 2500, "prefill_share": {"wall_us": {"decode": 10}}})
++        self.assertEqual(metrics["restore_total_ms"], 2.5)
++        self.assertEqual(metrics["admit_deferrals"], 0)
++        self.assertEqual(metrics["prefill_share.wall_us.decode"], 10)
++        self.assertEqual(metrics["evictions"], "n/a")
++        self.assertEqual(health_metrics({"ok": True})["admit_deferrals"], "n/a")
++
++    def test_drift_per_block(self):
++        rows = [dict(build=b, repeat=1, rate=r) for b, r in zip("ABBA", [10, 12, 18, 12])]
++        result, = comparisons(rows)
++        self.assertEqual(result["candidate_minus_base"], 4)
++        self.assertEqual(result["base_end_minus_start"], 2)
++        rows[1]["rate"] = "n/a"
++        self.assertEqual(comparisons(rows)[0]["candidate_minus_base"], "n/a")
++        self.assertEqual(comparisons(rows)[0]["base_end_minus_start"], 2)
++        with self.assertRaises(ValueError):
++            comparisons(rows[:-1])
++
++    def test_first_plateau(self):
++        def rows(*pairs):
++            return [dict(lanes=w, replay_completions_per_h=r) for w, r in pairs]
++
++        # A dip inside the margin is noise, not a plateau.
++        noisy = rows((8, 20), (16, 30), (32, 29))
++        self.assertIn("Highest tested width: 32", sweep_result(noisy))
++        dipped = rows((8, 20), (16, 30), (32, 20))
++        self.assertIn("Use 16", sweep_result(dipped))
++        self.assertIn("Highest tested width: 16", sweep_result(noisy[:2]))
++        flat = rows((8, 20), (16, 30), (32, 30))
++        self.assertIn("First plateau at 32", sweep_result(flat))
++        self.assertIn("Use 16", sweep_result(flat))
++        small_gain = rows((8, 20), (16, 30), (32, 31))
++        self.assertIn("Use 16", sweep_result(small_gain))
++        meaningful = rows((8, 20), (16, 30), (32, 32))
++        self.assertIn("Highest tested width: 32", sweep_result(meaningful))
++        exact_margin = rows((8, 20), (16, 100), (32, 105))
++        self.assertIn("Highest tested width: 32", sweep_result(exact_margin))
++
++    def test_hourly_completion_boundaries_and_partial_drain(self):
++        events = ["start\t0", "card\t3599999999999", "card\t3600000000000", "end\t5400000000000"]
++        report = hourly_rates(events, 9999)
++        self.assertEqual([h["replay_completions_per_h"] for h in report], [1, 2])
++        self.assertEqual(hourly_rates(events[:-1], 7200)[1]["replay_completions"], 1)
++        self.assertEqual(hourly_rates(["start\t0"], 4000)[1]["replay_completions_per_h"], 0)
++
++    def test_sampled_idle_coverage(self):
++        self.assertEqual(idle_interval(64, 64, 32, 10), 160)
++        self.assertIsNone(idle_interval(64, None, 32, 5))
++        with self.assertRaises(ValueError):
++            idle_interval(64, 65, 50, 1)
++
++
++class MeasurementTest(unittest.TestCase):
++    def test_one_window_and_the_full_fixture(self):
++        self.assertEqual(measurement_for({"busy_window_s": 120}),
++                         {"duration_s": 120, "card_set": "fixture"})
++        with self.assertRaises(ValueError):
++            measurement_for({"busy_window_s": 120, "serve": []})
++        with self.assertRaises(ValueError):
++            measurement_for({"busy_window_s": 120, "cards_per_lane": 2})
++        with self.assertRaises(ValueError):
++            measurement_for({"busy_window_s": 0})
++
++    def test_publish_renames_replay_counts(self):
++        row = publish_metrics({"cards_completed": "4", "cards_per_hour": "8", "lanes": "2"})
++        self.assertEqual(row["replay_completions"], "4")
++        self.assertEqual(row["replay_completions_per_h"], "8")
++        self.assertNotIn("cards_completed", row)
++        self.assertNotIn("cards_per_hour", row)
++
++    def test_soak_passes(self):
++        self.assertEqual(soak_passes(10, 4), 2.5)
++        with self.assertRaises(ValueError):
++            soak_passes(1, 0)
++
++    def test_stage_inputs_hashes_a_copy(self):
++        root = Path(tempfile.mkdtemp())
++        source = root / "model.bin"
++        source.write_bytes(b"abc")
++        staged = stage_inputs(root / "inputs", {"model": source})
++        copy = root / "inputs" / staged["model"]["file"]
++        self.assertEqual(copy.read_bytes(), b"abc")
++        self.assertEqual(staged["model"]["sha256"], hashlib.sha256(b"abc").hexdigest())
++        self.assertEqual(staged["model"]["file"], "model-model.bin")
++
++    def test_failed_leg_is_kept_and_guard_runs_each_attempt(self):
++        calls = {"guard": 0}
++
++        def guard():
++            calls["guard"] += 1
++
++        def start_leg(item):
++            if item == "bad":
++                raise RuntimeError("replay failed")
++            return {"lanes": item}, True
++
++        rows, error = run_measured_legs(["ok", "bad", "later"], start_leg, guard)
++        self.assertEqual(calls["guard"], 2)
++        self.assertEqual([row.get("lanes") for row in rows], ["ok", None])
++        self.assertEqual(rows[1]["error"], "replay failed")
++        self.assertEqual(error, "replay failed")
++
++    def test_guard_failure_keeps_the_row(self):
++        def guard():
++            raise RuntimeError("load is high")
++
++        def start_leg(item):
++            raise AssertionError("leg must not start")
++
++        rows, error = run_measured_legs([{"leg": 1, "repeat": 1, "build": "A"}], start_leg, guard)
++        self.assertEqual(len(rows), 1)
++        self.assertEqual(rows[0]["error"], "load is high")
++        self.assertEqual(rows[0]["leg"], 1)
++        self.assertEqual(rows[0]["build"], "A")
++        self.assertIn("load is high", error)
++
++    def test_invalid_leg_stops_without_dropping_the_row(self):
++        rows, error = run_measured_legs(["only"], lambda item: ({"lanes": item}, False), lambda: None)
++        self.assertEqual(rows, [{"lanes": "only"}])
++        self.assertIn("legs.tsv", error)
+diff --git a/tools/benchlib/test_soak.py b/tools/benchlib/test_soak.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..da0df3a05614302518067461c6461d2b649faeec
+--- /dev/null
++++ b/tools/benchlib/test_soak.py
+@@ -0,0 +1,298 @@
++import csv
++import io
++import os
++import subprocess
++import sys
++import tempfile
++import textwrap
++import time
++import unittest
++from pathlib import Path
++
++from soak import STILL_RUNNING, ServerExited, recovering_soak, stop_processes, wall_hourly_rates
++
++
++class Proc:
++    def __init__(self, code=None, pid=42):
++        self._code = code
++        self.returncode = code
++        self.pid = pid
++
++    def poll(self):
++        return self._code
++
++    def wait(self, timeout=None):
++        if self._code is None:
++            raise subprocess.TimeoutExpired("proc", timeout)
++        return self._code
++
++    def terminate(self):
++        if self._code is None:
++            self._code = -15
++            self.returncode = -15
++
++    def kill(self):
++        self.terminate()
++
++    def die(self, code):
++        self._code = code
++        self.returncode = code
++
++
++class Clock:
++    def __init__(self):
++        self.t = 0.0
++
++    def __call__(self):
++        return self.t
++
++
++class SoakAccountingTest(unittest.TestCase):
++    def test_downtime_is_inside_the_hourly_window(self):
++        rows = wall_hourly_rates([("card", 1_000_000_000)], 7200)
++        self.assertEqual([row["replay_completions"] for row in rows], [1, 0])
++        self.assertEqual([row["seconds"] for row in rows], [3600, 3600])
++        self.assertEqual(rows[0]["replay_completions_per_h"], 1)
++        self.assertEqual(rows[1]["replay_completions_per_h"], 0)
++        on_deadline = wall_hourly_rates([("card", 7_200_000_000_000)], 7200)
++        self.assertEqual(on_deadline[1]["replay_completions"], 1)
++
++    def test_restart_shifts_events_and_keeps_exit_3(self):
++        clock = Clock()
++        directory = Path(tempfile.mkdtemp())
++        phase = {"servers": 0, "replays": 0}
++        first = Proc(None, pid=1)
++        second = Proc(None, pid=2)
++
++        def launch_server():
++            phase["servers"] += 1
++            if phase["servers"] == 1:
++                clock.t = 0
++                return first
++            clock.t = 70
++            return second
++
++        def wait_ready(server):
++            return None
++
++        def launch_replay(remaining, events_path, server):
++            phase["replays"] += 1
++            if phase["replays"] == 1:
++                Path(events_path).write_text("start\t0\ncard\t5000000000\npartial\n")
++                return Proc(None, pid=7)
++            Path(events_path).write_text("start\t0\ncard\t0\nend\t0\n")
++            return Proc(0, pid=8)
++
++        def watch(server, replay):
++            if server.pid == 1:
++                server.die(3)
++                clock.t = 10
++                return STILL_RUNNING
++            clock.t = 100
++            return 0
++
++        outcome = recovering_soak(directory, 100, launch_server, wait_ready, launch_replay, watch,
++                                  now=clock)
++        self.assertEqual(outcome.status, "completed")
++        self.assertEqual(outcome.restarts, 1)
++        self.assertEqual(outcome.exits, [3])
++        text = (directory / "completion-events.tsv").read_text()
++        self.assertIn("card\t5000000000", text)
++        self.assertIn("card\t70000000000", text)
++        self.assertNotIn("partial", text)
++        with (directory / "hourly.tsv").open() as handle:
++            row = list(csv.DictReader(handle, delimiter="\t"))[0]
++        self.assertEqual(float(row["seconds"]), 100)
++        self.assertEqual(int(row["replay_completions"]), 2)
++        self.assertEqual(float(row["replay_completions_per_h"]), 72)
++        with (directory / "server-exits.tsv").open() as handle:
++            exits = list(csv.DictReader(handle, delimiter="\t"))
++        self.assertEqual(exits, [{"seq": "1", "returncode": "3", "action": "restart"}])
++        if outcome.server is not None:
++            outcome.server.terminate()
++
++    def test_restart_cap_stops_and_keeps_the_tripping_exit(self):
++        directory = Path(tempfile.mkdtemp())
++        launches = []
++
++        def launch_server():
++            launches.append(Proc(3, pid=len(launches) + 1))
++            return launches[-1]
++
++        def wait_ready(server):
++            raise ServerExited(server.poll())
++
++        def launch_replay(remaining, events_path, server):
++            raise AssertionError("replay must not start after an exit during readiness")
++
++        def watch(server, replay):
++            raise AssertionError("watch must not run")
++
++        outcome = recovering_soak(directory, 3600, launch_server, wait_ready, launch_replay, watch,
++                                  cap=5, now=lambda: 0)
++        self.assertEqual(outcome.status, "restart cap")
++        self.assertEqual(outcome.restarts, 5)
++        self.assertEqual(len(launches), 6)
++        self.assertEqual(outcome.exits, [3, 3, 3, 3, 3, 3])
++        self.assertTrue((directory / "completion-events.tsv").exists())
++        self.assertIn("restart cap", (directory / "soak.tsv").read_text())
++        with (directory / "server-exits.tsv").open() as handle:
++            rows = list(csv.DictReader(handle, delimiter="\t"))
++        self.assertEqual(len(rows), 6)
++        self.assertEqual(rows[-1]["action"], "cap")
++        self.assertEqual(rows[-1]["returncode"], "3")
++        self.assertTrue(all(row["action"] == "restart" for row in rows[:-1]))
++
++    def test_cap_keeps_partial_completion_events(self):
++        clock = Clock()
++        directory = Path(tempfile.mkdtemp())
++        generation = {"n": 0}
++
++        def launch_server():
++            generation["n"] += 1
++            clock.t = generation["n"] * 10
++            return Proc(None, pid=generation["n"])
++
++        def wait_ready(server):
++            return None
++
++        def launch_replay(remaining, events_path, server):
++            Path(events_path).write_text(f"start\t0\ncard\t{server.pid}000\n")
++            return Proc(None, pid=100 + server.pid)
++
++        def watch(server, replay):
++            server.die(3)
++            return STILL_RUNNING
++
++        outcome = recovering_soak(directory, 1000, launch_server, wait_ready, launch_replay, watch,
++                                  cap=1, now=clock)
++        self.assertEqual(outcome.status, "restart cap")
++        self.assertEqual(outcome.restarts, 1)
++        self.assertEqual(outcome.exits, [3, 3])
++        text = (directory / "completion-events.tsv").read_text()
++        self.assertIn("card\t", text)
++        self.assertEqual(text.count("card\t"), 2)
++
++
++class SoakRestartFixtureTest(unittest.TestCase):
++    def test_exit_3_restarts_and_preserves_events(self):
++        root = Path(tempfile.mkdtemp())
++        state = root / "state"
++        server_py = root / "server.py"
++        replay_py = root / "replay.py"
++        server_py.write_text(textwrap.dedent("""\
++            import os, sys, time
++            from pathlib import Path
++            state = Path(sys.argv[1])
++            state.mkdir(parents=True, exist_ok=True)
++            count_path = state / "count"
++            count = int(count_path.read_text()) if count_path.exists() else 0
++            count_path.write_text(str(count + 1))
++            marker = state / "up"
++            marker.write_text(str(os.getpid()))
++            (state / "ready").write_text(str(os.getpid()))
++            if count == 0:
++                time.sleep(0.4)
++                marker.unlink(missing_ok=True)
++                raise SystemExit(3)
++            while True:
++                time.sleep(0.2)
++            """))
++        replay_py.write_text(textwrap.dedent("""\
++            import sys, time
++            from pathlib import Path
++            events, duration_s, marker = sys.argv[1:]
++            duration = float(duration_s)
++            up = Path(marker)
++
++            with open(events, "w") as handle:
++                handle.write("start\\t0\\n")
++                handle.write("card\\t1000000\\n")
++                handle.flush()
++                began = time.monotonic()
++                while time.monotonic() - began < duration:
++                    if not up.exists():
++                        raise SystemExit(0)
++                    time.sleep(0.05)
++                elapsed = int((time.monotonic() - began) * 1e9)
++                handle.write(f"end\\t{elapsed}\\n")
++            """))
++        directory = root / "leg"
++
++        def launch_server():
++            return subprocess.Popen([sys.executable, str(server_py), str(state)])
++
++        def wait_ready(server):
++            deadline = time.monotonic() + 3
++            ready = state / "ready"
++            while time.monotonic() < deadline:
++                if server.poll() is not None:
++                    raise ServerExited(server.returncode)
++                if ready.exists() and ready.read_text().strip() == str(server.pid):
++                    return None
++                time.sleep(0.02)
++            raise TimeoutError("fixture server did not become ready")
++
++        def launch_replay(remaining, events_path, server):
++            return subprocess.Popen([sys.executable, str(replay_py), str(events_path), str(remaining), str(state / "up")])
++
++        def watch(server, replay):
++            try:
++                return replay.wait(timeout=0.1)
++            except subprocess.TimeoutExpired:
++                return STILL_RUNNING
++
++        outcome = None
++        try:
++            outcome = recovering_soak(directory, 1.5, launch_server, wait_ready, launch_replay, watch)
++            self.assertEqual(outcome.status, "completed")
++            self.assertEqual(outcome.restarts, 1)
++            self.assertEqual(outcome.exits, [3])
++            cards = [line for line in (directory / "completion-events.tsv").read_text().splitlines() if line.startswith("card\t")]
++            self.assertGreaterEqual(len(cards), 2)
++            stamps = [int(line.split("\t")[1]) for line in cards]
++            self.assertLess(stamps[0], stamps[1])
++            self.assertIn("restart", (directory / "server-exits.tsv").read_text())
++            self.assertNotIn("cap", (directory / "server-exits.tsv").read_text().splitlines()[-1])
++        finally:
++            if outcome is not None and outcome.server is not None and outcome.server.poll() is None:
++                outcome.server.kill()
++                outcome.server.wait(timeout=5)
++
++
++if __name__ == "__main__":
++    unittest.main()
++
++
++class SoakPassesAndStopTest(unittest.TestCase):
++    def test_passes_are_completions_over_the_card_set(self):
++        clock = Clock()
++        directory = Path(tempfile.mkdtemp())
++
++        def launch_server():
++            return Proc(None, pid=3)
++
++        def wait_ready(server):
++            return None
++
++        def launch_replay(remaining, events_path, server):
++            Path(events_path).write_text("start\t0\ncard\t1\ncard\t2\nend\t3\n")
++            return Proc(0, pid=4)
++
++        def watch(server, replay):
++            clock.t = 10
++            return 0
++
++        recovering_soak(directory, 10, launch_server, wait_ready, launch_replay, watch,
++                        now=clock, set_size=4)
++        with (directory / "soak.tsv").open() as handle:
++            row = list(csv.DictReader(handle, delimiter="\t"))[0]
++        self.assertEqual(row["replay_completions"], "2")
++        self.assertEqual(row["passes"], "0.5")
++
++    def test_stop_processes_terminates_a_live_child(self):
++        live = Proc(None, pid=9)
++        done = Proc(0, pid=8)
++        stop_processes([live, None, done])
++        self.assertEqual(live.poll(), -15)
++        self.assertEqual(done.poll(), 0)
+diff --git a/tools/benchlib/test_wrapper.py b/tools/benchlib/test_wrapper.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a35a8b2a399b0734a0a965c437c7b0c2a448128f
+--- /dev/null
++++ b/tools/benchlib/test_wrapper.py
+@@ -0,0 +1,37 @@
++import json
++import unittest
++from pathlib import Path
++
++from wrapper import live_serve_argv, service_gaps, wrapper_defaults
++
++ROOT = Path(__file__).resolve().parents[2]
++TEXT = (ROOT / "scripts" / "inky-fleet-serve.sh").read_text()
++LIVE = json.loads((Path(__file__).resolve().parent / "fleet.json").read_text())["live_service"]
++
++
++class WrapperTest(unittest.TestCase):
++    def test_wrapper_disagrees_with_the_live_service(self):
++        defaults = wrapper_defaults(TEXT)
++        self.assertEqual(defaults["queue"], "128")
++        self.assertFalse(defaults["loopcd"])
++        self.assertFalse(defaults["spill"])
++        gaps = service_gaps(TEXT, LIVE)
++        self.assertTrue(any("queue" in gap and "64" in gap for gap in gaps))
++        self.assertTrue(any("loopcd" in gap and "0.3" in gap for gap in gaps))
++        self.assertTrue(any("spill-dir" in gap and "always spills" in gap for gap in gaps))
++        self.assertTrue(any("record-dir" in gap for gap in gaps))
++
++    def test_live_argv_matches_the_running_service(self):
++        argv = live_serve_argv(
++            "inky", "model.gguf", "127.0.0.1:18096", 32, LIVE, "leg/records", "leg/spill")
++        self.assertEqual(argv[argv.index("--queue") + 1], "64")
++        self.assertEqual(argv[argv.index("--loopcd") + 1], "0.3")
++        self.assertEqual(argv[argv.index("--effort") + 1], "low")
++        self.assertEqual(argv[argv.index("--lanes") + 1], "32")
++        self.assertEqual(argv[argv.index("--record-dir") + 1], "leg/records")
++        self.assertEqual(argv[argv.index("--spill-dir") + 1], "leg/spill")
++        self.assertNotIn("--key-env", argv)
++        self.assertNotIn("--kv4", argv)
++        self.assertNotIn("--max-spill-bytes", argv)
++        with self.assertRaises(ValueError):
++            live_serve_argv("inky", "model.gguf", "127.0.0.1:18096", 32, LIVE, "leg/records")
+diff --git a/tools/benchlib/wrapper.py b/tools/benchlib/wrapper.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f5ba1fb16bf0e2f2e760a76adb6d865852072a8
+--- /dev/null
++++ b/tools/benchlib/wrapper.py
+@@ -0,0 +1,76 @@
++import re
++
++def wrapper_defaults(text):
++    """Read production serve defaults from the fleet wrapper source."""
++    def grab(name):
++        needle = f"{name}=${{{name}:-"
++        at = text.find(needle)
++        if at < 0:
++            raise ValueError(f"wrapper is missing the default for {name}")
++        rest = text[at + len(needle):]
++        value = rest.split("}", 1)[0].strip().strip('"')
++        if not value:
++            raise ValueError(f"wrapper default for {name} is empty")
++        return value
++
++    if 'exec "$INKY_BIN" serve' not in text:
++        raise ValueError("wrapper has no serve exec")
++    exec_block = text[text.index('exec "$INKY_BIN" serve'):]
++    if not re.search(r"INKY_CTX=131072", text):
++        raise ValueError("wrapper is missing the large-memory context default")
++    return {
++        "queue": grab("INKY_QUEUE"),
++        "effort": grab("INKY_EFFORT"),
++        "tokens": grab("INKY_MAX_TOKENS"),
++        "ctx": "131072",
++        "kv4": grab("INKY_KV4") == "1",
++        "sparse_topk": grab("INKY_SPARSE_TOPK"),
++        "anchors": grab("INKY_SPARSE_ANCHORS"),
++        "min_ctx": grab("INKY_SPARSE_MIN_CTX"),
++        "stitch": grab("INKY_KV_STITCH") == "1",
++        "loopcd": "--loopcd" in exec_block,
++        "spill": "--spill-dir" in exec_block,
++    }
++
++
++def live_serve_argv(binary, model, bind, lanes, live, record_dir, spill_dir=None):
++    """Argv for the running v0.2.3 service. The fleet wrapper is a different command.
++
++    A loopback bench stays unauthenticated and does not pass --key-env.
++    Record and spill directories are private to the leg.
++    """
++    for key in ("queue", "loopcd", "effort", "ctx", "tokens"):
++        if key not in live or str(live[key]).strip() == "":
++            raise ValueError(f"live service profile is missing {key}")
++    argv = [str(binary), "serve", "-m", str(model), "-c", str(live["ctx"]), "-n", str(live["tokens"]),
++            "--lanes", str(lanes), "--queue", str(live["queue"]), "--loopcd", str(live["loopcd"]),
++            "--effort", str(live["effort"]), "--bind", str(bind)]
++    if live.get("record"):
++        if not record_dir:
++            raise ValueError("live service records cards; a record directory is required")
++        argv += ["--record-dir", str(record_dir)]
++    if live.get("spill"):
++        if not spill_dir:
++            raise ValueError("live service spills blocks; a spill directory is required")
++        argv += ["--spill-dir", str(spill_dir)]
++    return argv
++
++
++def service_gaps(wrapper_text, live):
++    """Name where the fleet wrapper disagrees with the running service."""
++    defaults = wrapper_defaults(wrapper_text)
++    gaps = []
++    if defaults["queue"] != str(live["queue"]):
++        gaps.append(f"queue: wrapper {defaults['queue']}, live service {live['queue']}")
++    live_loop = str(live.get("loopcd", "0"))
++    if live_loop not in ("0", "0.0", "") and not defaults["loopcd"]:
++        gaps.append(f"loopcd: wrapper omits it, live service {live_loop}")
++    if defaults["loopcd"] and live_loop in ("0", "0.0", ""):
++        gaps.append("loopcd: wrapper passes it, live service does not")
++    if live.get("record") and not defaults.get("record"):
++        gaps.append("record-dir: live service always records, wrapper records only when asked")
++    if live.get("spill") and not defaults["spill"]:
++        gaps.append("spill-dir: live service always spills, wrapper does not")
++    if defaults["spill"] and not live.get("spill"):
++        gaps.append("spill-dir: wrapper passes it, live service does not")
++    return gaps
+diff --git a/tools/replay/main.go b/tools/replay/main.go
+index ffe43de476e0ae5e021fc6649541281221795b47..6bd40af28c3c0ab5900ecd64a12a44864398d78c 100644
+--- a/tools/replay/main.go
++++ b/tools/replay/main.go
+@@ -10,6 +10,7 @@ import (
+ 	"os"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"time"
+ )
+ 
+@@ -56,6 +57,7 @@ func runCLIWithDeps(args []string, getenv func(string) string, client *http.Clie
+ 	minPerLaneTokS := fs.Float64("min-per-lane-tok-s", 0, "optional per-lane tok/s floor (0 = disabled)")
+ 	keyEnv := fs.String("key-env", "", "optional environment variable holding bearer API key")
+ 	outTSV := fs.String("out-tsv", "", "optional path to write TSV summary")
++	events := fs.String("events", "", "optional single-rung completion timeline (event and elapsed nanoseconds)")
+ 	outMD := fs.String("out-md", "", "optional path to write Markdown summary")
+ 
+ 	if err := fs.Parse(args); err != nil {
+@@ -93,7 +95,7 @@ func runCLIWithDeps(args []string, getenv func(string) string, client *http.Clie
+ 	}
+ 
+ 	if *linked {
+-		if *duration != 0 || *cardsPerRung != 0 || *outTSV != "" || *outMD != "" {
++		if *events != "" || *duration != 0 || *cardsPerRung != 0 || *outTSV != "" || *outMD != "" {
+ 			fmt.Fprintln(stderr, "linked replay uses complete trajectories and JSONL stdout")
+ 			return 2
+ 		}
+@@ -123,7 +125,33 @@ func runCLIWithDeps(args []string, getenv func(string) string, client *http.Clie
+ 		Clock:  clk,
+ 	}
+ 
++	var eventErr error
++	if *events != "" {
++		if len(lanes) != 1 {
++			fmt.Fprintln(stderr, "--events requires one rung")
++			return 2
++		}
++		f, err := os.OpenFile(*events, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
++		if err != nil {
++			fmt.Fprintln(stderr, err)
++			return 1
++		}
++		defer f.Close()
++		var mu sync.Mutex
++		cfg.Event = func(kind string, elapsed time.Duration) {
++			mu.Lock()
++			defer mu.Unlock()
++			if eventErr == nil {
++				_, eventErr = fmt.Fprintf(f, "%s\t%d\n", kind, elapsed.Nanoseconds())
++			}
++		}
++	}
++
+ 	rungs, knee, err := RunSweep(context.Background(), cfg, cards)
++	if eventErr != nil {
++		fmt.Fprintln(stderr, eventErr)
++		return 1
++	}
+ 	if err != nil {
+ 		fmt.Fprintf(stderr, "sweep failed: %v\n", err)
+ 		if len(rungs) == 0 {
+diff --git a/tools/replay/replay.go b/tools/replay/replay.go
+index 4df05dec7edc5b7f70d4351635607a9703cf9058..3706394037f86a0f9f467243072cd86d06704c65 100644
+--- a/tools/replay/replay.go
++++ b/tools/replay/replay.go
+@@ -63,6 +63,8 @@ func (realClock) Sleep(d time.Duration) { time.Sleep(d) }
+ 
+ // SweepConfig configures a replay lane-count sweep.
+ type SweepConfig struct {
++	// Event receives elapsed time from rung start. Concurrent card workers may call it.
++	Event           func(string, time.Duration)
+ 	BaseURL         string
+ 	APIKey          string
+ 	LaneCounts      []int
+@@ -437,6 +439,9 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
+ 	pollTelemetryOnce(ctx, client, baseURL, cfg.APIKey, cfg.ServerPID, rssSampler, headroomSampler, &memory)
+ 
+ 	start := clk.Now()
++	if cfg.Event != nil {
++		cfg.Event("start", 0)
++	}
+ 	_, useRealTimers := clk.(realClock)
+ 	healthCtx, cancelHealth := context.WithCancel(ctx)
+ 	var healthWG sync.WaitGroup
+@@ -525,6 +530,9 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
+ 				}
+ 				if cardOK {
+ 					completedCards.Add(1)
++					if cfg.Event != nil {
++						cfg.Event("card", clk.Now().Sub(start))
++					}
+ 				}
+ 			}
+ 		}()
+@@ -536,7 +544,11 @@ func RunRung(ctx context.Context, cfg SweepConfig, lanes int, cards []Card) Rung
+ 	// Capture final post-rung memory snapshot if not yet sampled.
+ 	pollTelemetryOnce(ctx, client, baseURL, cfg.APIKey, cfg.ServerPID, rssSampler, headroomSampler, &memory)
+ 
+-	wall := clk.Now().Sub(start).Seconds()
++	elapsed := clk.Now().Sub(start)
++	if cfg.Event != nil {
++		cfg.Event("end", elapsed)
++	}
++	wall := elapsed.Seconds()
+ 	if wall <= 0 {
+ 		wall = 1e-9
+ 	}
+diff --git a/tools/replay/replay_test.go b/tools/replay/replay_test.go
+index 124843acbd9dd5df840b1806b0c14b07e8d37f76..53485019f9e930f2c92b560cf6d6dd38a6741934 100644
+--- a/tools/replay/replay_test.go
++++ b/tools/replay/replay_test.go
+@@ -713,3 +713,34 @@ func TestNegativeServerPIDRejectedBeforeTraffic(t *testing.T) {
+ 		t.Fatalf("exit=%d requests=%d stderr=%s", code, calls.Load(), stderr.String())
+ 	}
+ }
++
++func TestCompletionEventsCountWholeCards(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "events.tsv")
++	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++		if r.URL.Path == "/health" {
++			return memResponse(200, "application/json", `{"ok":true}`, nil), nil
++		}
++		return memResponse(200, "text/event-stream",
++			"data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":1}}\n\ndata: [DONE]\n\n", nil), nil
++	})}
++	var stderr bytes.Buffer
++	code := runCLIWithDeps([]string{"--input", "testdata/sample_cards.jsonl", "--force-stream",
++		"--lanes", "2", "--cards", "3", "--events", path}, func(string) string { return "" },
++		client, newFakeClock(time.Unix(0, 0)), io.Discard, &stderr)
++	if code != 0 {
++		t.Fatalf("exit %d: %s", code, &stderr)
++	}
++	data, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	lines := strings.FieldsFunc(string(data), func(r rune) bool { return r == '\n' })
++	if len(lines) != 5 || lines[0] != "start\t0" || !strings.HasPrefix(lines[4], "end\t") {
++		t.Fatalf("unexpected completion timeline: %q", data)
++	}
++	for _, line := range lines[1:4] {
++		if !strings.HasPrefix(line, "card\t") {
++			t.Fatalf("unexpected completion event: %q", line)
++		}
++	}
++}

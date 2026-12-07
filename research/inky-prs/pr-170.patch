@@ -1,0 +1,712 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e6198d885783009bb7ffab07596dc8639fd78d22..5619c725d328316628c334e82d53f387b11eee82 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -29,7 +29,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "inky-engine"
+-version = "2.0.4"
++version = "2.0.5"
+ dependencies = [
+  "block2",
+  "libc",
+diff --git a/Cargo.toml b/Cargo.toml
+index 04243a80c6c9988a747137526d2716d6a1f6087e..1b3a42b565cf3ea8451a376912c3f88f3840ec3b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "inky-engine"
+-version = "2.0.4"
++version = "2.0.5"
+ edition = "2021"
+ description = "A hand-fused Metal inference engine for Thinking Machines' Inkling 2 Mini, for Apple M5 Macs"
+ license = "GPL-3.0-or-later"
+diff --git a/docs/releases/v2.0.5.md b/docs/releases/v2.0.5.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..04724f6f6f6d30dc50d4ae22aabd10705d6217c9
+--- /dev/null
++++ b/docs/releases/v2.0.5.md
+@@ -0,0 +1,20 @@
++Inky `v2.0.5` stops `inky serve` from giving away memory the GPU may still be writing when a GPU step hangs. A wedged step now ends the process with exit status 3, and the supervisor starts a fresh one.
++
++## What was wrong
++
++`inky serve` waits up to 30 seconds for each GPU step it has committed (prefill, verify and decode). Before this release, when a step was still running at 30 seconds, the scheduler gave up on it: it failed the step's lanes, released their cache slots, rolled back verify state and submitted the next step, all while the GPU might still be running the old one. Other requests could then be given slots and batch scratch the old step was still writing, and get wrong replies. This only matters when the GPU hangs, but when it does, the damage is silent.
++
++## What it does now
++
++- **A wedged step ends the process.** If a committed step is still running when its 30 seconds are up, `inky serve` prints one line to stderr naming the step and exits with status `3` at once. It does not release, roll back or reuse anything the step may touch, and runs no more scheduler code. A step that completes or fails on the last poll before the deadline is treated as finished, as before.
++- **The supervisor restarts it.** Under launchd with `KeepAlive` set to true, the exit restarts `inky serve` on a fresh engine and cache pool. In-flight requests on the old process fail; new requests go to the new one once it has loaded.
++- **The exit does not depend on stderr.** The diagnostic is written with a write whose failure is ignored, so a closed stderr cannot turn the exit into a panic.
++- Prefill, verify and decode share the one wait, so all three behave the same way.
++
++Output is unchanged: nothing in this release touches the model or its kernels.
++
++## How it was tested
++
++- **A model of the step lifecycle.** `specs/GpuStepTimeout.tla` models a step being submitted, waited on, completed or faulted, timed out, released and reused, and checks that no slot or batch scratch is released or reused while a step that wrote it is in flight, and that every step settles. Reversed configurations reproduce the old bug (`GpuTimeoutRelease`, `GpuTimeoutReuse`, `GpuTimeoutScratch`) and show why a deadline is needed at all (`GpuWaitForever`).
++- **The real decision in a child process.** `serve::tests::gpu_step_deadline_exits_before_release_or_reuse` runs the production wait in a child test process with a fake GPU and a fake clock, for each of prefill, verify and decode. A step still running at the deadline must exit `3` with nothing after the submit; a step that completes or fails on the deadline poll must be released only after that poll; and with stderr a pipe whose reader has closed, each stage must still exit `3`.
++- **A restart under launchd, on an M5 Max.** A throwaway LaunchAgent shaped like the production one (`KeepAlive` true, `ThrottleInterval` 10) ran a wrapper that exited `3` on its first two launches and then ran this release's `inky serve` on a spare port. launchd restarted the job after each exit `3` (`last exit code = 3`, a new PID 10 seconds later each time), and the third launch served a chat completion. A GPU hang can't be produced on demand, so this checks the restart, not the hang.
+diff --git a/specs/GpuStepTimeout.cfg b/specs/GpuStepTimeout.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c3cf54df42857bd04b2cf5a1ba5fc4d1b6024db
+--- /dev/null
++++ b/specs/GpuStepTimeout.cfg
+@@ -0,0 +1,13 @@
++SPECIFICATION Spec
++CHECK_DEADLOCK FALSE
++CONSTANTS
++ Slots = {s1, s2}
++ MaxJobs = 3
++ Deadline = 2
++ Bug = "none"
++INVARIANTS
++ TypeOK
++ NoReuseInFlight
++ NoReleaseInFlight
++ NoScratchReuseInFlight
++PROPERTY Settles
+diff --git a/specs/GpuStepTimeout.tla b/specs/GpuStepTimeout.tla
+new file mode 100644
+index 0000000000000000000000000000000000000000..1620fd9e26a929964121c0cd4a7ed6a7c1ee4119
+--- /dev/null
++++ b/specs/GpuStepTimeout.tla
+@@ -0,0 +1,131 @@
++---------------------------- MODULE GpuStepTimeout ----------------------------
++\* The life of a committed GPU step and the memory it touches (src/serve.rs:
++\* wait_committed_step_bounded, wait_step_or_exit, wait_for_gpu_completion,
++\* the prefill, verify and decode steps' failure cleanup: fail_step,
++\* rollback_verify, LaneS::release_job, release_cancelled_waiting).
++\*
++\* Jobs hold KV slots (a lane's blocks and buffers). The scheduler commits a
++\* step over some jobs (submitted). The GPU writes those jobs' slots and the
++\* shared batch scratch until it completes or faults, which it may do at any
++\* time, including long after the deadline, or never (a wedged GPU). The
++\* scheduler waits (waiting), polling before reading the clock, so a terminal
++\* status seen at the deadline wins. A step that ended settles (completed): on
++\* a fault its jobs fail and their slots are freed (released), and a later
++\* admission may take them (reused); the next step reuses the scratch. A step
++\* still running at the deadline (timed out) makes the process exit at once,
++\* freeing nothing, for the supervisor to restart (exited). Jobs outside the
++\* step may finish or be cancelled and free their slots at any time. The clock
++\* is abstract: 0 at commit, Deadline = the step timeout.
++\*
++\* Reversed witnesses (Bug = "release" is the code before this fix: at the
++\* deadline it failed the step's jobs, freed their slots and went on to the
++\* next step while the GPU still ran the old one):
++\*   GpuTimeoutRelease:  a slot is freed while its step is in flight -> NoReleaseInFlight
++\*   GpuTimeoutReuse:    another job reuses a slot the step is still
++\*                       writing (wrong replies)                     -> NoReuseInFlight
++\*   GpuTimeoutScratch:  the next step reuses the batch scratch the
++\*                       old step is still writing                   -> NoScratchReuseInFlight
++\*   GpuWaitForever (Bug = "waitforever"): the trivially safe fix with no
++\*                       deadline hangs forever on a wedged GPU      -> Settles (temporal)
++EXTENDS Naturals, FiniteSets
++
++CONSTANTS Slots, MaxJobs, Deadline, Bug
++ASSUME /\ IsFiniteSet(Slots) /\ MaxJobs \in 1..5 /\ Deadline \in 1..3
++       /\ Bug \in {"none", "release", "waitforever"}
++
++Jobs == 1..MaxJobs
++Free == 0
++
++VARIABLES owner,     \* slot -> the job holding it, or Free
++          nextJob,   \* the next job to admit
++          pc,        \* scheduler: "idle", "waiting", "exited"
++          clock,     \* time since the step's commit
++          stepJobs,  \* the scheduler's view: jobs in the step it waits for
++          gpu,       \* "idle", "running", "done", "fault"
++          writes,    \* <<slot, job>> pairs the running step writes
++          scratchRace \* a step was committed while an earlier one still ran (shared scratch)
++vars == <<owner, nextJob, pc, clock, stepJobs, gpu, writes, scratchRace>>
++
++Init == /\ owner = [s \in Slots |-> Free] /\ nextJob = 1 /\ pc = "idle" /\ clock = 0
++        /\ stepJobs = {} /\ gpu = "idle" /\ writes = {} /\ scratchRace = FALSE
++
++Live == {owner[s] : s \in Slots} \ {Free}
++InFlight == gpu = "running"
++
++\* admit a new job onto a free slot (a freed slot is reused here)
++Admit == /\ pc = "idle" /\ nextJob <= MaxJobs
++         /\ \E s \in Slots : owner[s] = Free /\ owner' = [owner EXCEPT ![s] = nextJob]
++         /\ nextJob' = nextJob + 1
++         /\ UNCHANGED <<pc, clock, stepJobs, gpu, writes, scratchRace>>
++
++\* encode and commit a step over some live jobs, then wait for it; the GPU
++\* runs one step after another, so a step committed while an earlier one runs
++\* joins its writes and overwrites the scratch the earlier one is using
++Submit == /\ pc = "idle"
++          /\ \E js \in SUBSET Live :
++                /\ js /= {}
++                /\ stepJobs' = js
++                /\ writes' = (IF InFlight THEN writes ELSE {})
++                             \cup {<<s, owner[s]>> : s \in {t \in Slots : owner[t] \in js}}
++          /\ scratchRace' = (scratchRace \/ InFlight)
++          /\ gpu' = "running" /\ pc' = "waiting" /\ clock' = 0
++          /\ UNCHANGED <<owner, nextJob>>
++
++\* the GPU ends its work, at any time or never
++GpuEnd == /\ InFlight
++          /\ \E r \in {"done", "fault"} : gpu' = r
++          /\ UNCHANGED <<owner, nextJob, pc, clock, stepJobs, writes, scratchRace>>
++
++\* time passes during the wait
++Tick == /\ pc = "waiting" /\ InFlight /\ clock < Deadline
++        /\ clock' = clock + 1
++        /\ UNCHANGED <<owner, nextJob, pc, stepJobs, gpu, writes, scratchRace>>
++
++FreeJobs(js) == [s \in Slots |-> IF owner[s] \in js THEN Free ELSE owner[s]]
++
++\* the wait returns: a completed step goes on, a faulted one fails its jobs (fail_step, rollback_verify)
++Settle == /\ pc = "waiting" /\ gpu \in {"done", "fault"}
++          /\ owner' = IF gpu = "fault" THEN FreeJobs(stepJobs) ELSE owner
++          /\ pc' = "idle" /\ clock' = 0 /\ stepJobs' = {} /\ gpu' = "idle" /\ writes' = {}
++          /\ UNCHANGED <<nextJob, scratchRace>>
++
++\* still running at the deadline: exit at once, freeing nothing (wait_step_or_exit)
++Exit == /\ Bug = "none"
++        /\ pc = "waiting" /\ InFlight /\ clock = Deadline
++        /\ pc' = "exited"
++        /\ UNCHANGED <<owner, nextJob, clock, stepJobs, gpu, writes, scratchRace>>
++
++\* Bug "release": the old wait returned a timeout; the step's jobs failed and the scheduler went on
++TimeoutRelease == /\ Bug = "release"
++                  /\ pc = "waiting" /\ InFlight /\ clock = Deadline
++                  /\ owner' = FreeJobs(stepJobs)
++                  /\ pc' = "idle" /\ clock' = 0 /\ stepJobs' = {}
++                  /\ UNCHANGED <<nextJob, gpu, writes, scratchRace>>
++
++\* the GPU's late end after the scheduler stopped tracking the step (Bug "release" only)
++Forget == /\ pc = "idle" /\ gpu \in {"done", "fault"}
++          /\ gpu' = "idle" /\ writes' = {}
++          /\ UNCHANGED <<owner, nextJob, pc, clock, stepJobs, scratchRace>>
++
++\* a job outside the step finishes or is cancelled (release_cancelled_waiting, LaneS::release_job)
++Finish == /\ pc /= "exited"
++          /\ \E j \in Live \ stepJobs : owner' = FreeJobs({j})
++          /\ UNCHANGED <<nextJob, pc, clock, stepJobs, gpu, writes, scratchRace>>
++
++Next == Admit \/ Submit \/ GpuEnd \/ Tick \/ Settle \/ Exit \/ TimeoutRelease \/ Forget \/ Finish
++Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Settle) /\ WF_vars(Exit)
++
++TypeOK == /\ owner \in [Slots -> Jobs \cup {Free}] /\ nextJob \in 1..(MaxJobs + 1)
++          /\ pc \in {"idle", "waiting", "exited"} /\ clock \in 0..Deadline
++          /\ stepJobs \subseteq Jobs /\ gpu \in {"idle", "running", "done", "fault"}
++          /\ writes \subseteq Slots \X Jobs /\ scratchRace \in BOOLEAN
++
++\* no slot is reused while a step that wrote it is in flight
++NoReuseInFlight == InFlight => \A w \in writes : owner[w[1]] \in {w[2], Free}
++\* no slot is even released while a step that wrote it is in flight
++NoReleaseInFlight == InFlight => \A w \in writes : owner[w[1]] = w[2]
++\* no step reuses the batch scratch while an earlier step may still write it
++NoScratchReuseInFlight == ~scratchRace
++\* every wait ends: the step settles or the server exits for a restart
++Settles == pc = "waiting" ~> pc \in {"idle", "exited"}
++=============================================================================
+diff --git a/specs/GpuStepTimeout4.cfg b/specs/GpuStepTimeout4.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..68a5de4892a5af6c551bf59a2e477d1a3941223c
+--- /dev/null
++++ b/specs/GpuStepTimeout4.cfg
+@@ -0,0 +1,13 @@
++SPECIFICATION Spec
++CHECK_DEADLOCK FALSE
++CONSTANTS
++ Slots = {s1, s2}
++ MaxJobs = 4
++ Deadline = 2
++ Bug = "none"
++INVARIANTS
++ TypeOK
++ NoReuseInFlight
++ NoReleaseInFlight
++ NoScratchReuseInFlight
++PROPERTY Settles
+diff --git a/specs/GpuTimeoutRelease.cfg b/specs/GpuTimeoutRelease.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..243e2f2eae205dc9b47947a621ce4151ee9609ff
+--- /dev/null
++++ b/specs/GpuTimeoutRelease.cfg
+@@ -0,0 +1,10 @@
++SPECIFICATION Spec
++CHECK_DEADLOCK FALSE
++CONSTANTS
++ Slots = {s1, s2}
++ MaxJobs = 3
++ Deadline = 2
++ Bug = "release"
++INVARIANTS
++ TypeOK
++ NoReleaseInFlight
+diff --git a/specs/GpuTimeoutReuse.cfg b/specs/GpuTimeoutReuse.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..c10d351ad3a53ce736ecf6af483177ed42f9b361
+--- /dev/null
++++ b/specs/GpuTimeoutReuse.cfg
+@@ -0,0 +1,10 @@
++SPECIFICATION Spec
++CHECK_DEADLOCK FALSE
++CONSTANTS
++ Slots = {s1, s2}
++ MaxJobs = 3
++ Deadline = 2
++ Bug = "release"
++INVARIANTS
++ TypeOK
++ NoReuseInFlight
+diff --git a/specs/GpuTimeoutScratch.cfg b/specs/GpuTimeoutScratch.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..b70d38cee089cb4c289ad6f31031c716c3f25c30
+--- /dev/null
++++ b/specs/GpuTimeoutScratch.cfg
+@@ -0,0 +1,10 @@
++SPECIFICATION Spec
++CHECK_DEADLOCK FALSE
++CONSTANTS
++ Slots = {s1, s2}
++ MaxJobs = 3
++ Deadline = 2
++ Bug = "release"
++INVARIANTS
++ TypeOK
++ NoScratchReuseInFlight
+diff --git a/specs/GpuWaitForever.cfg b/specs/GpuWaitForever.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c5bf36641e3e8123593291a51d45c099c9e6f07
+--- /dev/null
++++ b/specs/GpuWaitForever.cfg
+@@ -0,0 +1,13 @@
++SPECIFICATION Spec
++CHECK_DEADLOCK FALSE
++CONSTANTS
++ Slots = {s1, s2}
++ MaxJobs = 3
++ Deadline = 2
++ Bug = "waitforever"
++INVARIANTS
++ TypeOK
++ NoReuseInFlight
++ NoReleaseInFlight
++ NoScratchReuseInFlight
++PROPERTY Settles
+diff --git a/specs/README.md b/specs/README.md
+index fd2a9acf7c4c079db9071cfe7de3a0fe885d112b..58770f35fd6855381f9b2282d555e7ce10bec29e 100644
+--- a/specs/README.md
++++ b/specs/README.md
+@@ -217,6 +217,39 @@ from `serve::scheduler_trace::dump` or Metal serving runs via `--replay`), pinni
+ mutations to TLC counterexamples (`never-preempt`, `frozen-age`, `late-reserve`, `stale-age`,
+ `ignore-credit`, `unclamped-time`).
+ 
++## Committed GPU step deadline (`GpuStepTimeout`)
++
++`specs/GpuStepTimeout.tla` models the life of a committed prefill, verify or decode step
++in `src/serve.rs` (`wait_committed_step_bounded`, `wait_step_or_exit`): submitted,
++waiting, completed or faulted (settled), timed out, slots released and reused. The GPU
++may end a step at any time, long after the deadline, or never. A terminal status seen on
++the deadline poll wins; a step still running at the deadline makes inky exit
++`EXIT_GPU_STEP_TIMEOUT` (`3`) at once, releasing nothing, for the supervisor to restart.
++The diagnostic is a fallible write, so a closed stderr cannot turn the exit into a panic.
++
++The model's clock starts at `Submit` (the commit). The code's starts at poll entry, after
++the commit and the host and spill work overlapped with the step, so a step may run on the
++GPU slightly longer than the timeout before it is declared wedged. That shifts wall-clock
++timing only: pool ownership is the same, since nothing is released before a terminal poll.
++
++- **Checked properties**: `TypeOK`, `NoReuseInFlight` (no slot is reused while a step
++  that wrote it is in flight), `NoReleaseInFlight`, `NoScratchReuseInFlight` (no step
++  reuses the batch scratch while an earlier step may write it), and liveness `Settles`
++  (every wait ends in a settled step or an exit), in `GpuStepTimeout` (`3` jobs) and
++  `GpuStepTimeout4` (`4` jobs).
++- **Reversed witnesses (`4`)**: the code before this fix (`Bug = "release"`: at the
++  deadline fail the step's jobs, free their slots and go on) in `GpuTimeoutRelease`
++  (`NoReleaseInFlight`), `GpuTimeoutReuse` (`NoReuseInFlight`: another lane reuses a slot
++  the step still writes, so wrong replies) and `GpuTimeoutScratch`
++  (`NoScratchReuseInFlight`); and temporal `GpuWaitForever` (`Bug = "waitforever"`, no
++  deadline: a wedged GPU hangs the server forever, `Settles`).
++- **Rust binding**: `serve::tests::gpu_step_deadline_exits_before_release_or_reuse` runs
++  the production decision in a child test process with a fake GPU and fake clock, for each
++  stage: a completion after the deadline must exit `3` with nothing after the submit (no
++  return, rollback, release or reuse); completion or error on the deadline poll must
++  release only after that poll. With stderr a pipe whose reader closed before the deadline,
++  each stage must still exit `3` with nothing after the submit.
++
+ ## Serve step bypass bound (`ServeStepBypass`)
+ 
+ `specs/ServeStepBypass.tla` models `ServeStepPlanner::plan_and_begin_step` with its counter
+diff --git a/specs/run_tlc.zsh b/specs/run_tlc.zsh
+index 8e280fd0753455da3d29ff8cec2b4d54405e51d6..46540e2c5052603de576ba11ca6e70595198093c 100755
+--- a/specs/run_tlc.zsh
++++ b/specs/run_tlc.zsh
+@@ -383,6 +383,13 @@ check ChunkedCommitLastOnly ChunkedCommit OkImpliesAllDone
+ check ChunkedCommitEarlyTail ChunkedCommit SampleAfterChunks
+ check ChunkedCommitNoDrain ChunkedCommit DrainedBeforeEncode
+ check ChunkedCommitLateWrite ChunkedCommit NoWriteRace
++# Committed GPU step deadline (src/serve.rs wait_step_or_exit): exit, never release or reuse, while the step may run.
++check GpuStepTimeout GpuStepTimeout
++check GpuStepTimeout4 GpuStepTimeout
++check GpuTimeoutRelease GpuStepTimeout NoReleaseInFlight
++check GpuTimeoutReuse GpuStepTimeout NoReuseInFlight
++check GpuTimeoutScratch GpuStepTimeout NoScratchReuseInFlight
++check GpuWaitForever GpuStepTimeout Settles temporal
+ 
+ (( ran > 0 )) || { echo >&2 "run_tlc.zsh: no check selected (TLC_ONLY=$only TLC_EXCEPT=$except TLC_NIGHTLY_ONLY=$nightly_only)"; exit 1; }
+ if [[ -n $only ]]; then
+diff --git a/src/serve.rs b/src/serve.rs
+index 7bf15db7e7aa0088e51ace1a6fd6d814de36f9a3..95dde5617fb4679ba025cb042abee2e453d6cd1a 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -718,7 +718,11 @@ fn choose_lane(cands: &[LaneCand]) -> Option<Admission> {
+     }
+ }
+ 
++/// A committed GPU step still running after this long is wedged: inky exits `EXIT_GPU_STEP_TIMEOUT` without
++/// releasing anything the step may still touch, so the supervisor restarts it (specs/GpuStepTimeout.tla).
+ const DEFAULT_GPU_STEP_TIMEOUT: Duration = Duration::from_secs(30);
++/// `inky serve`'s exit status when a committed GPU step is still running at its deadline.
++pub const EXIT_GPU_STEP_TIMEOUT: i32 = 3;
+ const DEFAULT_SCHEDULER_STALL_THRESHOLD: Duration = Duration::from_secs(30);
+ 
+ /// Shared atomic scheduler heartbeat and active-step stall monitor exposed through `/health`.
+@@ -794,13 +798,6 @@ impl SchedulerHealth {
+         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+     }
+ 
+-    fn end_step_failed(&self, now: Instant, reason: String) {
+-        let ns = self.rel_ns(now);
+-        self.in_step.store(false, Ordering::Release);
+-        self.last_heartbeat_ns.store(ns, Ordering::Release);
+-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+-    }
+-
+     fn record_share(&self, planner: &crate::scheduler::ServeStepPlanner) {
+         *self.share.lock().unwrap_or_else(|e| e.into_inner()) = (planner.prefill_share(), planner.share_stats());
+     }
+@@ -839,33 +836,47 @@ struct DeferralCounters {
+     step_pool_deferrals: AtomicU64,
+ }
+ 
++/// How the wait for a committed GPU step ended.
++#[derive(Debug, PartialEq, Eq)]
++enum GpuStepEnd {
++    /// The command buffer reached `Completed` (`Ok`) or `Error` (`Err`): the GPU is done with the step.
++    Done(Result<(), String>),
++    /// The deadline passed with the step still in this nonterminal status: the GPU may still read and write
++    /// the step's lanes, blocks and batch scratch.
++    Deadline(MTLCommandBufferStatus),
++}
++
++/// Poll a committed GPU step until it is terminal or `timeout` passes, with time an argument. Each round polls
++/// before reading the clock, so a terminal status observed at the deadline wins. The clock starts here, at poll
++/// entry, after the step's commit and the host and spill work overlapped with it (`overlap_host_work_during_gpu`),
++/// not at the commit that specs/GpuStepTimeout.tla calls Submit: the step may have run on the GPU a little longer
++/// than `timeout` when it is declared wedged. That shifts wall-clock timing only; pool ownership is unaffected,
++/// since nothing is released before a terminal poll either way.
+ fn wait_for_gpu_completion(
+     stage: &str,
+     timeout: Duration,
+     mut now: impl FnMut() -> Instant,
+     mut poll: impl FnMut() -> (MTLCommandBufferStatus, Option<String>),
+     mut sleep_fn: impl FnMut(Duration),
+-) -> Result<(), String> {
++) -> GpuStepEnd {
+     let start = now();
+     let deadline = start + timeout;
+     loop {
+         let (status, err_desc) = poll();
+         match status {
+-            MTLCommandBufferStatus::Completed => return Ok(()),
++            MTLCommandBufferStatus::Completed => return GpuStepEnd::Done(Ok(())),
+             MTLCommandBufferStatus::Error => {
+-                if let Some(desc) = err_desc {
+-                    eprintln!("[serve] Metal {stage} failed ({status:?}): {desc}");
+-                } else {
+-                    eprintln!("[serve] Metal {stage} failed ({status:?})");
+-                }
+-                return Err(format!("Metal {stage} failed"));
++                // Fallible, like the deadline's diagnostic: a closed stderr must not panic the scheduler.
++                let _ = match err_desc {
++                    Some(desc) => writeln!(std::io::stderr(), "[serve] Metal {stage} failed ({status:?}): {desc}"),
++                    None => writeln!(std::io::stderr(), "[serve] Metal {stage} failed ({status:?})"),
++                };
++                return GpuStepEnd::Done(Err(format!("Metal {stage} failed")));
+             }
+             _ => {
+                 let cur = now();
+                 if cur >= deadline {
+-                    let msg = format!("Metal {stage} timed out after {}ms", timeout.as_millis());
+-                    eprintln!("[serve] {msg} ({status:?})");
+-                    return Err(msg);
++                    return GpuStepEnd::Deadline(status);
+                 }
+                 let rem = deadline.saturating_duration_since(cur);
+                 sleep_fn(Duration::from_micros(100).min(rem));
+@@ -874,22 +885,57 @@ fn wait_for_gpu_completion(
+     }
+ }
+ 
++/// The decision every committed step (prefill, verify, decode) takes, with time an argument. A terminal end
++/// returns to the step's own cleanup, which may then release, roll back and reuse. A step still running at the
++/// deadline never returns: the GPU may still write its lanes, blocks and scratch, so releasing or reusing any of
++/// them could corrupt other lanes' replies. inky exits at once, before any scheduler code runs, unwinding
++/// nothing; the supervisor restarts it on a fresh engine and pool (specs/GpuStepTimeout.tla).
++fn wait_step_or_exit(
++    stage: &str,
++    timeout: Duration,
++    health: Option<&SchedulerHealth>,
++    now: impl FnMut() -> Instant,
++    poll: impl FnMut() -> (MTLCommandBufferStatus, Option<String>),
++    sleep_fn: impl FnMut(Duration),
++) -> Result<(), String> {
++    match wait_for_gpu_completion(stage, timeout, now, poll, sleep_fn) {
++        GpuStepEnd::Done(res) => {
++            if let Some(health) = health {
++                health.end_step_ok(Instant::now());
++            }
++            res
++        }
++        GpuStepEnd::Deadline(status) => {
++            // A fallible write: eprintln! panics when stderr is a pipe whose reader closed, and the exit must not
++            // depend on stderr.
++            let _ = writeln!(
++                std::io::stderr(),
++                "[serve] Metal {stage} still {status:?} after {}ms: exiting {EXIT_GPU_STEP_TIMEOUT} without releasing its lanes; the supervisor must restart inky",
++                timeout.as_millis()
++            );
++            std::process::exit(EXIT_GPU_STEP_TIMEOUT)
++        }
++    }
++}
++
+ /// Wait for an already-committed `MTLCommandBuffer` up to `DEFAULT_GPU_STEP_TIMEOUT`.
+ #[cfg(test)]
+ fn wait_committed_step(cb: &CmdBuf, stage: &str) -> Result<(), String> {
+     wait_committed_step_bounded(cb, stage, DEFAULT_GPU_STEP_TIMEOUT, None)
+ }
+ 
+-/// Wait for an already-committed `MTLCommandBuffer` up to `timeout` and inspect its completion status.
++/// Wait for an already-committed `MTLCommandBuffer` up to `timeout`: `Ok` on completion, `Err` on a Metal error
++/// (the GPU is done with the step either way); still running at `timeout`, the process exits (`wait_step_or_exit`).
+ fn wait_committed_step_bounded(
+     cb: &CmdBuf,
+     stage: &str,
+     timeout: Duration,
+     health: Option<&SchedulerHealth>,
+ ) -> Result<(), String> {
+-    let res = wait_for_gpu_completion(
++    wait_step_or_exit(
+         stage,
+         timeout,
++        health,
+         Instant::now,
+         || {
+             let st = cb.status();
+@@ -901,15 +947,7 @@ fn wait_committed_step_bounded(
+             (st, desc)
+         },
+         std::thread::sleep,
+-    );
+-    if let Some(health) = health {
+-        match &res {
+-            Ok(()) => health.end_step_ok(Instant::now()),
+-            Err(msg) if msg.contains("timed out") => health.end_step_failed(Instant::now(), msg.clone()),
+-            Err(_) => health.end_step_ok(Instant::now()),
+-        }
+-    }
+-    res
++    )
+ }
+ 
+ /// Safe non-GPU host work overlapped while a committed `MTLCommandBuffer` executes on GPU:
+@@ -12027,6 +12065,147 @@ mod tests {
+         assert_eq!(gate.inflight(), 0);
+     }
+ 
++    const GPU_TIMEOUT_CHILD: &str = "INKY_TEST_GPU_TIMEOUT_CHILD";
++
++    /// The child half of `gpu_step_deadline_exits_before_release_or_reuse`: one committed step through the
++    /// production decision (`wait_step_or_exit`) and, if it returns, the step's ordinary cleanup, with a fake GPU and
++    /// a fake clock (no real time passes). Request A holds the only Full slot; B waits for it. Each event goes to
++    /// stdout (a pipe to the parent) as an `EVENT` line before the next action, so the parent sees how far it got.
++    /// `gpu` is when the fake GPU ends: `late` (Completed 5 s after the deadline), `completed` or `error` (on the
++    /// deadline poll).
++    fn gpu_timeout_child(stage: &str, gpu: &str, wait_for_stdin: bool) {
++        use crate::blocks::{BlockIndex, BlockKind, BlockPools, BlockTable};
++        if wait_for_stdin {
++            // The parent closes its end of our stderr pipe, then releases us.
++            let mut line = String::new();
++            std::io::stdin().read_line(&mut line).unwrap();
++        }
++        let event = |e: String| println!("EVENT {e}");
++        let t0 = Instant::now();
++        let timeout = DEFAULT_GPU_STEP_TIMEOUT;
++        let health = SchedulerHealth::with_thresholds(t0, timeout, timeout);
++        let mut pools = BlockPools::with_capacities(1, 2, 1).unwrap();
++        let mut cache = ServeBlockCache::new();
++        let (mut tbl_a, mut st_a) = (BlockTable::new(16).unwrap(), LaneBlockState::default());
++        let mut tbl_b = BlockTable::new(16).unwrap();
++        let full = |tbl: &BlockTable| tbl.get(BlockKind::Full, BlockIndex::new(0)).unwrap().map(|e| e.slot());
++        cache.ensure_span_blocks(&mut pools, &mut tbl_a, 0, 1).unwrap();
++        let slot_a = full(&tbl_a).unwrap();
++        assert!(cache.ensure_span_blocks(&mut pools, &mut tbl_b, 0, 1).is_err(), "A holds the only Full slot");
++        let deadline = t0 + timeout;
++        let gpu_end = match gpu {
++            "late" => deadline + Duration::from_secs(5),
++            "completed" | "error" => deadline,
++            _ => panic!("unknown fake GPU {gpu}"),
++        };
++        let gpu_done = std::cell::Cell::new(false);
++        let fake_now = std::cell::Cell::new(t0);
++        event(format!("submit {stage} A"));
++        health.begin_step(t0);
++        let res = wait_step_or_exit(
++            stage,
++            timeout,
++            Some(&health),
++            || fake_now.get(),
++            || {
++                if fake_now.get() < gpu_end {
++                    return (MTLCommandBufferStatus::Scheduled, None);
++                }
++                gpu_done.set(true);
++                event(format!("terminal at {}ms", fake_now.get().duration_since(t0).as_millis()));
++                if gpu == "error" {
++                    (MTLCommandBufferStatus::Error, Some("fake fault".into()))
++                } else {
++                    (MTLCommandBufferStatus::Completed, None)
++                }
++            },
++            |d| fake_now.set(fake_now.get() + d.max(Duration::from_millis(250))),
++        );
++        let in_flight = if gpu_done.get() { "" } else { " IN FLIGHT" };
++        event(format!("returned {res:?}{in_flight}"));
++        // The ordinary failure cleanup (fail_step and, for verify, rollback_verify), then B's admission.
++        if res.is_err() && stage == "verify" {
++            event(format!("rollback A{in_flight}"));
++        }
++        cache.release_lane(&mut pools, &mut tbl_a, &mut st_a);
++        event(format!("release A{in_flight}"));
++        cache.ensure_span_blocks(&mut pools, &mut tbl_b, 0, 1).unwrap();
++        let reused = if full(&tbl_b) == Some(slot_a) { "A's slot" } else { "another slot" };
++        event(format!("admit B on {reused}{in_flight}"));
++        assert!(gpu_done.get(), "released while the fake GPU still ran the step");
++    }
++
++    /// specs/GpuStepTimeout.tla's NoReuseInFlight against the production committed-step decision, for prefill,
++    /// verify and decode. A child test process runs `gpu_timeout_child` (the real exit cannot touch the test
++    /// runner). The fake GPU completes 5 s after the deadline: the child must exit `EXIT_GPU_STEP_TIMEOUT` with the
++    /// timeout diagnostic and no event after the submit (no return, rollback, release or reuse of A's slot). Before
++    /// this fix the wait returned a timeout at 30 s, the scheduler released A and B took A's slot while the GPU still
++    /// wrote it. Controls: Completed or Error on the deadline poll return to the ordinary path, releasing only after
++    /// the terminal poll.
++    #[test]
++    fn gpu_step_deadline_exits_before_release_or_reuse() {
++        if let Ok(case) = std::env::var(GPU_TIMEOUT_CHILD) {
++            let mut parts = case.split(':');
++            let (stage, gpu) = (parts.next().unwrap(), parts.next().unwrap());
++            gpu_timeout_child(stage, gpu, parts.next() == Some("closed-stderr"));
++            return;
++        }
++        let run = |stage: &str, gpu: &str| {
++            let out = std::process::Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", "serve::tests::gpu_step_deadline_exits_before_release_or_reuse", "--nocapture"])
++                .args(["--test-threads", "1"])
++                .env(GPU_TIMEOUT_CHILD, format!("{stage}:{gpu}"))
++                .output()
++                .unwrap();
++            let events: Vec<String> = String::from_utf8_lossy(&out.stdout)
++                .lines()
++                // libtest's "test ... " prefix may share the first event's line.
++                .filter_map(|l| l.split_once("EVENT ").map(|(_, e)| e.to_string()))
++                .collect();
++            (out.status.code(), events, String::from_utf8_lossy(&out.stderr).into_owned())
++        };
++        // stderr a pipe whose reader closed before the deadline: the diagnostic fails, the exit status must not.
++        let run_closed_stderr = |stage: &str| {
++            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", "serve::tests::gpu_step_deadline_exits_before_release_or_reuse", "--nocapture"])
++                .args(["--test-threads", "1"])
++                .env(GPU_TIMEOUT_CHILD, format!("{stage}:late:closed-stderr"))
++                .stdin(std::process::Stdio::piped())
++                .stdout(std::process::Stdio::piped())
++                .stderr(std::process::Stdio::piped())
++                .spawn()
++                .unwrap();
++            drop(child.stderr.take());
++            child.stdin.take().unwrap().write_all(b"go\n").unwrap();
++            let out = child.wait_with_output().unwrap();
++            let events: Vec<String> = String::from_utf8_lossy(&out.stdout)
++                .lines()
++                .filter_map(|l| l.split_once("EVENT ").map(|(_, e)| e.to_string()))
++                .collect();
++            (out.status.code(), events)
++        };
++        for stage in ["prefill", "verify", "decode"] {
++            let (code, events) = run_closed_stderr(stage);
++            assert_eq!(code, Some(EXIT_GPU_STEP_TIMEOUT), "{stage} with a closed stderr: {events:?}");
++            assert_eq!(events, [format!("submit {stage} A")], "{stage} with a closed stderr");
++            let (code, events, stderr) = run(stage, "late");
++            assert_eq!(code, Some(EXIT_GPU_STEP_TIMEOUT), "{stage}: {events:?} {stderr}");
++            assert_eq!(events, [format!("submit {stage} A")], "{stage}: nothing may follow the submit");
++            let diagnostic = format!("Metal {stage} still {:?} after 30000ms: exiting 3 without releasing its lanes", MTLCommandBufferStatus::Scheduled);
++            assert!(stderr.contains(&diagnostic), "{stage}: {stderr}");
++            for (gpu, res) in [("completed", "Ok(())".to_string()), ("error", format!("Err(\"Metal {stage} failed\")"))] {
++                let (code, events, stderr) = run(stage, gpu);
++                assert_eq!(code, Some(0), "{stage} {gpu}: {events:?} {stderr}");
++                let mut want = vec![format!("submit {stage} A"), "terminal at 30000ms".into(), format!("returned {res}")];
++                if gpu == "error" && stage == "verify" {
++                    want.push("rollback A".into());
++                }
++                want.extend(["release A".into(), "admit B on A's slot".into()]);
++                assert_eq!(events, want, "{stage} {gpu}");
++            }
++        }
++    }
++
+     #[test]
+     fn scheduler_health_reports_503_on_stalled_step_or_gpu_timeout_and_200_when_idle() {
+         let t0 = Instant::now();
+@@ -12055,23 +12234,30 @@ mod tests {
+         cx.health.end_step_ok(t0 + Duration::from_millis(170));
+         assert_eq!(health_response(&cx, t0 + Duration::from_millis(500)).0, 200);
+ 
+-        // GPU step deadline helper times out deterministically with fake clock and zero real sleep:
++        // The GPU step deadline is reached deterministically with a fake clock and zero real sleep, and a terminal
++        // status seen on the deadline poll wins over the deadline:
+         let fake_now = std::cell::Cell::new(t0);
+-        let timeout_err = wait_for_gpu_completion(
++        let end = wait_for_gpu_completion(
+             "prefill",
+             Duration::from_millis(25),
+             || fake_now.get(),
+-            || (MTLCommandBufferStatus::Committed, None),
++            || (MTLCommandBufferStatus::Scheduled, None),
+             |_| fake_now.set(fake_now.get() + Duration::from_millis(10)),
+-        )
+-        .unwrap_err();
+-        assert!(timeout_err.contains("Metal prefill timed out after 25ms"), "got: {timeout_err}");
+-        cx.health.end_step_failed(fake_now.get(), timeout_err);
+-        let (code_failed, body_failed) = health_response(&cx, fake_now.get());
+-        assert_eq!(code_failed, 503);
+-        let v_failed: Value = serde_json::from_str(&body_failed).unwrap();
+-        assert_eq!(v_failed["ok"], false);
+-        assert!(v_failed["reason"].as_str().unwrap().contains("timed out"));
++        );
++        assert_eq!(end, GpuStepEnd::Deadline(MTLCommandBufferStatus::Scheduled));
++        assert_eq!(fake_now.get(), t0 + Duration::from_millis(30));
++        let done = wait_for_gpu_completion(
++            "prefill",
++            Duration::from_millis(25),
++            || fake_now.get(),
++            || {
++                let late = fake_now.get() >= t0 + Duration::from_millis(50);
++                (if late { MTLCommandBufferStatus::Completed } else { MTLCommandBufferStatus::Scheduled }, None)
++            },
++            |_| fake_now.set(fake_now.get() + Duration::from_millis(5)),
++        );
++        assert_eq!(done, GpuStepEnd::Done(Ok(())));
++        assert_eq!(fake_now.get(), t0 + Duration::from_millis(50));
+ 
+         // Deferral counters appear in /health when non-zero, and non-KV + LoopCD bytes are counted once:
+         cx.health.end_step_ok(fake_now.get());
