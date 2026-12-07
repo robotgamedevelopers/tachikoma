@@ -2,7 +2,7 @@
 
 tachikoma is inky's successor: the same thing on the same hardware, just as specific, but with multiple models (Inkling included). The target is the most correct sprint cards per hour at width on the M5 Max MacBook Pro with 128 GB. It is tuned to that machine as hard as inky is; portability is not a goal. Like inky, it is not built for interactive use: it trades single-lane latency away for width whenever it can. Eventually an M5 Ultra Mac Studio with 512 GB may become a second target, tuned just as specifically. Nothing below 128 GB is a target.
 
-It is written in Rust and Metal, and it starts from inky's engine: inky has a lot of good work in it, and we start from it. The order is: inky as the foundation, then a model-family seam, then the other models ported in. MLX, llama.cpp and Chad's seeker are references and baselines to measure against, never the product. inky goes on serving Inkling meanwhile; in time it folds into tachikoma.
+It is written in Rust and Metal, and it starts from inky's engine: inky has a lot of good work in it, and we start from it. The order is: inky as the foundation, then a model-family seam, then the other models ported in. MLX, llama.cpp and Chad's seeker are references and baselines to measure against, never the product. inky remains available for Inkling and receives serious bug fixes only. New engine work belongs in tachikoma.
 
 > "So the other models, you will start with say, inky in rust as a foundation, and then generalize to the other models and port in." Glenn Fiedler, 2026-12-05
 
@@ -36,6 +36,10 @@ It is written in Rust and Metal, and it starts from inky's engine: inky has a lo
 | Serves Inkling 2 Mini bit-identical to inky in exact mode | ❌ |
 | inky's TLA+ models of the lane pool, KV pool and scheduler carried over, trace-checked in CI | ❌ |
 | Inkling scored on sprint cards at inky's correct cards per hour, on the M5 MacBook | ❌ |
+| Carry one deadline from admission through response delivery | ❌ |
+| Keep GPU buffers alive through timeout and isolate failures by lane | ❌ |
+| Check long-context prefill, decode and checkpoint restore against a reference | ❌ |
+| Qualify full-width serving on matched cards and under sustained load | ❌ |
 | complete | 0% |
 
 [Source data](docs/roadmap.sexp)

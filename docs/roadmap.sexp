@@ -60,20 +60,39 @@
           ("ci" "Per-PR CI: unit and smoke tests, about a minute; GPU, functional and TLA+ checks nightly")
           ("inkling" "Serves Inkling 2 Mini bit-identical to inky in exact mode")
           ("tla" "inky's TLA+ models of the lane pool, KV pool and scheduler carried over, trace-checked in CI")
-          ("score" "Inkling scored on sprint cards at inky's correct cards per hour, on the M5 MacBook"))
+          ("score" "Inkling scored on sprint cards at inky's correct cards per hour, on the M5 MacBook")
+          ("deadline" "Carry one deadline from admission through response delivery")
+          ("gpu-lifetime" "Keep GPU buffers alive through timeout and isolate failures by lane")
+          ("reference" "Check long-context prefill, decode and checkpoint restore against a reference")
+          ("soak" "Qualify full-width serving on matched cards and under sustained load"))
    :columns (("done" "done"))
    :cells (("base" "done" "t-base") ("credits" "done" "t-credits") ("ci" "done" "t-ci") ("inkling" "done" "t-inkling")
-           ("tla" "done" "t-tla") ("score" "done" "t-score")))
+           ("tla" "done" "t-tla") ("score" "done" "t-score")
+           ("deadline" "done" "t-deadline") ("gpu-lifetime" "done" "t-gpu-lifetime") ("reference" "done" "t-reference") ("soak" "done" "t-soak")))
   (:id "t-credits" :type :task :title "Credit every source we take code from" :state :todo
    :said "Make sure as we incorporate code from inky, seeker etc. that we properly credit (Glenn Fiedler, 2026-12-05)"
    :sources ("inky: Glenn Fiedler and Rowan Claude, GPL-3.0-or-later, robotgamedevelopers/inky" "seeker: Chad Barb, Apache-2.0 (keep LICENSE and NOTICE, mark modified files), github.com/chadlyb/seeker" "DeepInfer-Mac: Haorui Li, under its own licence" "erisinky: Eris, GPL-3.0-or-later, github.com/Eriskii/erisinky (the engine); Chad's fork github.com/chadlyb/erisinky adds his changes under the same licence, credited as its README states" "MLX: Apple, MIT, where Metal arithmetic derives from it" "code inky itself took from Tima's fork and from erisinky keeps the credit inky gives it")
    :note "Each PR that brings code in keeps the original copyright and licence headers, adds a modified-by line where changed, adds a CREDITS.md row (source, commit, author, licence, what was taken), and names the source and commit in its commit message. A CI check refuses a borrowed file with no CREDITS row.")
   (:id "t-base" :type :task :title "tachikoma from inky-engine" :state :todo
-   :note "inky stays the Inkling engine and keeps shipping v3.0.x; tachikoma takes its source as the base. Licence: inky is GPL-3.0-or-later, tachikoma AGPL-3.0; GPL-3.0 section 13 allows the combination; notices kept.")
-  (:id "t-ci" :type :task :title "tachikoma per-PR CI" :state :todo)
+   :note "inky receives serious bug fixes only. tachikoma takes its source as the base for new engine work. Licence: inky is GPL-3.0-or-later, tachikoma AGPL-3.0; GPL-3.0 section 13 allows the combination; notices kept.")
+  (:id "t-ci" :type :task :title "tachikoma per-PR CI" :state :todo
+   :note "Run reviewed GPU jobs on the self-hosted M5 under a dedicated unprivileged account. Exercise the trusted trigger and check that an unreviewed pull request cannot schedule a job on the machine.")
   (:id "t-inkling" :type :task :title "Inkling 2 Mini bit-identical to inky" :state :todo)
   (:id "t-tla" :type :task :title "TLA+ models carried and trace-checked" :state :todo)
   (:id "t-score" :type :task :title "Inkling at inky's correct cards per hour" :state :todo)
+
+  (:id "t-deadline" :type :task :title "Carry one deadline from admission through response delivery" :state :todo
+   :what "Force a queue rejection, an inference timeout, a stalled response writer, a disconnect and a successful drain on both HTTP APIs. Join client and server receipts by request ID. Account for every request exactly once and distinguish a server flush from confirmed client receipt."
+   :links ("https://github.com/robotgamedevelopers/inky/pull/169" "https://github.com/robotgamedevelopers/inky/pull/238" "https://github.com/robotgamedevelopers/inky/pull/246" "https://github.com/robotgamedevelopers/inky/pull/332"))
+  (:id "t-gpu-lifetime" :type :task :title "Keep GPU buffers alive through timeout and isolate failures by lane" :state :todo
+   :what "Delay GPU completion beyond the request deadline. Check that scratch and KV buffers stay pinned until the device finishes, then return to the pool. Inject a non-finite result in one lane and verify the other lanes retain their checkpoints and reproduce their clean-run outputs."
+   :links ("https://github.com/robotgamedevelopers/inky/pull/170" "https://github.com/robotgamedevelopers/inky/pull/232"))
+  (:id "t-reference" :type :task :title "Check long-context prefill, decode and checkpoint restore against a reference" :state :todo
+   :what "On the M5 Max, compare next-token distributions against a pinned reference at matching positions, including row 1023 and the longest supported context. Record tolerance per KV format. Repeat seeded retrieval after cold prefill and warm restore. Perturb a reference vector to verify that the test catches drift."
+   :links ("https://github.com/robotgamedevelopers/inky/pull/172" "https://github.com/robotgamedevelopers/inky/pull/182" "https://github.com/robotgamedevelopers/inky/pull/282"))
+  (:id "t-soak" :type :task :title "Qualify full-width serving on matched cards and under sustained load" :state :todo
+   :what "Run baseline and candidate in A/B/B/A order on the same Mac, frozen cards, seeds and deadlines. Count first-attempt solves over elapsed machine hours through the last card. Record binary and weight hashes, settings, queue, prefill, decode and delivery times. Follow with a multi-day soak and check for dropped replies, stuck lanes and growth in live blocks, memory or disk."
+   :links ("https://github.com/robotgamedevelopers/inky/pull/180" "https://github.com/robotgamedevelopers/inky/pull/332"))
 
   ; ---------------------------------------------------------------- Inkling in its released precision (inky's v4, moved here)
   (:id "inkling-native" :type :roadmap :title "Inkling in its released precision (inky's v4, moved here)"
@@ -210,6 +229,8 @@
   (:id "t-research-checkpoint-value" :type :task :title "Keep tool-turn checkpoints by saved time per byte" :state :todo
    :evidence ("https://arxiv.org/abs/2609.18849")
    :note "Retain checkpoints by expected saved time per marginal byte, with revocable retention hints and SSD prefetch only when it beats the tool return time. Reported: 20.7% lower p90 post-tool TTFT vs LRU. Exact. 3-6 days. Proposed by Stella Codex."
+   :next ("Compare cold and warm tool turns under cache pressure. Exercise trim while a checkpoint is pinned, deferred trim after release, and correct cold fallback after eviction.")
+   :links ("https://github.com/robotgamedevelopers/inky/pull/173" "https://github.com/robotgamedevelopers/inky/pull/174" "https://github.com/robotgamedevelopers/inky/pull/309")
    :moved-from "inky t-research-checkpoint-value at e33d99b")
   (:id "t-research-program-sched" :type :task :title "Program-aware scheduling with aging" :state :todo
    :evidence ("https://arxiv.org/abs/2502.13965")
@@ -230,6 +251,8 @@
   (:id "t-research-adaptive-speclen" :type :task :title "Goodput-adaptive speculation length per lane and batch" :state :todo
    :evidence ("https://arxiv.org/abs/2406.14066" "https://arxiv.org/abs/2408.11049")
    :note "Choose draft length per lane from measured acceptance and batch goodput (SmartSpec), since MagicDec shows speculation still pays at batch 32-256 at long context. Lossless. Low to medium cost. Proposed by Rowan, from the paper survey."
+   :next ("Mix zero-length and positive draft spans in one batch. Compare each lane against independent exact verification through acceptance and rollback. Count fallbacks by cause before scoring a wider run.")
+   :links ("https://github.com/robotgamedevelopers/inky/pull/178" "https://github.com/robotgamedevelopers/inky/pull/179")
    :moved-from "inky t-research-adaptive-speclen at e33d99b")
   (:id "t-research-shared-prefix-attn" :type :task :title "Shared-prefix attention for many lanes, with a tensor-core cascade" :state :todo
    :evidence ("https://arxiv.org/abs/2402.05099" "https://arxiv.org/abs/2501.01005" "docs/DESIGN.md")
